@@ -1,0 +1,62 @@
+[gd_scene load_steps=6 format=3]
+
+[ext_resource type="Script" path="res://scripts/spectral_gt_rs_vehicle.gd" id="1_script"]
+[ext_resource type="PackedScene" path="res://assets/spectral_gt_rs_game_ready.glb" id="2_model"]
+
+[sub_resource type="BoxShape3D" id="BoxShape3D_hull"]
+size = Vector3(1.98, 0.9, 4.95)
+
+[sub_resource type="Curve" id="Curve_steer"]
+_data = [Vector2(0, 1), 0.0, 0.0, 0, 0, Vector2(0.25, 0.78), 0.0, 0.0, 0, 0, Vector2(0.6, 0.42), 0.0, 0.0, 0, 0, Vector2(1, 0.24), 0.0, 0.0, 0, 0]
+point_count = 4
+
+[sub_resource type="Curve" id="Curve_grip"]
+_data = [Vector2(0, 0), 0.0, 0.0, 0, 0, Vector2(0.1, 0.78), 0.0, 0.0, 0, 0, Vector2(0.22, 1), 0.0, 0.0, 0, 0, Vector2(0.55, 0.86), 0.0, 0.0, 0, 0, Vector2(1, 0.62), 0.0, 0.0, 0, 0]
+point_count = 5
+
+[node name="CarBody" type="RigidBody3D"]
+collision_layer = 2
+mass = 1500.0
+center_of_mass_mode = 1
+center_of_mass = Vector3(0, -0.35, 0)
+can_sleep = false
+linear_damp = 0.05
+angular_damp = 0.25
+script = ExtResource("1_script")
+steering_curve = SubResource("Curve_steer")
+lateral_grip_curve = SubResource("Curve_grip")
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.88, 0)
+shape = SubResource("BoxShape3D_hull")
+
+[node name="VisualModel" parent="." instance=ExtResource("2_model")]
+transform = Transform3D(0, 0, 1, 0, 1, 0, -1, 0, 0, 0, 0, 0)
+
+[node name="FL_Wheel" type="RayCast3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -1.015, 0.92, -1.37)
+target_position = Vector3(0, -1.04, 0)
+
+[node name="FR_Wheel" type="RayCast3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.015, 0.92, -1.37)
+target_position = Vector3(0, -1.04, 0)
+
+[node name="RL_Wheel" type="RayCast3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -1.015, 0.92, 1.48)
+target_position = Vector3(0, -1.04, 0)
+
+[node name="RR_Wheel" type="RayCast3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.015, 0.92, 1.48)
+target_position = Vector3(0, -1.04, 0)
+
+[node name="FL_WheelMesh" type="Node3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -1.015, 0.53, -1.37)
+
+[node name="FR_WheelMesh" type="Node3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.015, 0.53, -1.37)
+
+[node name="RL_WheelMesh" type="Node3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -1.015, 0.53, 1.48)
+
+[node name="RR_WheelMesh" type="Node3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.015, 0.53, 1.48)

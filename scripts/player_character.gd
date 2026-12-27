@@ -1,0 +1,360 @@
+extends CharacterBody3D
+## Playable GTA-style 3D On-Foot Character Controller (Godot 4.8 + Jolt Physics)
+## Uses rigged PBR human GLB with skeletal animations: Idle, Walk, Run
+## Features: Jump, Auto-Vault over fences/car hood, Crouch, Rain Wetting, Off-Road Dirt, Puddle Splashes
+
+const WALK_SPEED := 3.6
+const RUN_SPEED := 8.2
+const CROUCH_SPEED := 2.1
+const JUMP_VEL := 7.8
+const GRAVITY := 19.6
+const STAMINA_DRAIN_SPRINT := 9.5
+const STAMINA_REGEN_IDLE := 18.0
+const STAMINA_REGEN_WALK := 9.0
+const STAMINA_JUMP_COST := 12.0
+
+var model_root: Node3D
+var anim_player: AnimationPlayer
+var col_shape: CollisionShape3D
+var body_mats: Array[StandardMaterial3D] = []
+var base_albedos: Array[Color] = []
+var puddle_splash: GPUParticles3D
+var dirt_dust: GPUParticles3D
+
+var current_anim := ""
+var crouch_blend := 0.0
+var wet_level := 0.0
+var dirt_level := 0.0
+var stamina := 100.0
+var exhausted := false
+var player_health := 100.0
+var hurt_timer := 0.0
+var turn_lean := 0.0
+var pitch_lean := 0.0
+var breath_phase := 0.0
+var on_car_surface := false
+var step_timer := 0.0
+var cam_yaw := 0.0
+var cam_pitch := 0.24
+var is_active := false
+
+func _ready() -> void:
+	collision_layer = 8
+	collision_mask = 1
+	floor_snap_length = 0.25
+
+	col_shape = CollisionShape3D.new()
+	var cap := CapsuleShape3D.new()
+	cap.radius = 0.34
+	cap.height = 1.75
+	col_shape.shape = cap
+	col_shape.position = Vector3(0.0, 0.88, 0.0)
+	add_child(col_shape)
+
+	var packed := preload("res://assets/player_character.glb") as PackedScene
+	if packed != null:
+		model_root = packed.instantiate() as Node3D
+		model_root.rotation.y = 0.0 # Soldier.glb already faces -Z forward in Godot!
+		add_child(model_root)
+		for ap in model_root.find_children("*", "AnimationPlayer", true, false):
+			anim_player = ap as AnimationPlayer
+			break
+		if anim_player != null:
+			for anim_name in ["Idle", "Walk", "Run"]:
+				if anim_player.has_animation(anim_name):
+					var anim := anim_player.get_animation(anim_name)
+					if anim != null:
+						anim.loop_mode = Animation.LOOP_LINEAR
+			_play_anim("Idle", 0.1)
+		# Enable crisp real-time shadows on every mesh & clone materials for rain wetting / dirt tint
+		body_mats.clear()
+		base_albedos.clear()
+		for mi in model_root.find_children("*", "MeshInstance3D", true, false):
+			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+			if mi.mesh == null: continue
+			for s in range(mi.mesh.get_surface_count()):
+				var mat: Material = mi.get_active_material(s)
+				if mat is StandardMaterial3D:
+					var dup := (mat as StandardMaterial3D).duplicate() as StandardMaterial3D
+					mi.set_surface_override_material(s, dup)
+					body_mats.append(dup)
+					base_albedos.append(dup.albedo_color)
+
+	# Grounded soft AO contact shadow quad directly under character boots
+	var ao_grad := Gradient.new()
+	ao_grad.offsets = PackedFloat32Array([0.0, 0.55, 1.0])
+	ao_grad.colors = PackedColorArray([Color(0.0, 0.0, 0.0, 0.58), Color(0.0, 0.0, 0.0, 0.28), Color(0.0, 0.0, 0.0, 0.0)])
+	var ao_tex := GradientTexture2D.new()
+	ao_tex.width = 64; ao_tex.height = 64
+	ao_tex.fill = GradientTexture2D.FILL_RADIAL
+	ao_tex.fill_from = Vector2(0.5, 0.5); ao_tex.fill_to = Vector2(0.5, 0.0)
+	ao_tex.gradient = ao_grad
+	var ao_mat := StandardMaterial3D.new()
+	ao_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	ao_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	ao_mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+	ao_mat.albedo_texture = ao_tex
+	var ao_plane := PlaneMesh.new()
+	ao_plane.size = Vector2(0.95, 0.95)
+	ao_plane.material = ao_mat
+	var ao_inst := MeshInstance3D.new()
+	ao_inst.name = "CharContactShadow"
+	ao_inst.mesh = ao_plane
+	ao_inst.position = Vector3(0.0, 0.025, 0.0)
+	ao_inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(ao_inst)
+
+	_setup_foot_fx()
+	visible = false
+
+func _setup_foot_fx() -> void:
+	# Soft radial watery splash droplets (never blocky squares; only fires when inside actual puddle!)
+	puddle_splash = GPUParticles3D.new()
+	puddle_splash.name = "PlayerPuddleSplash"
+	puddle_splash.position = Vector3(0.0, 0.05, 0.0)
+	puddle_splash.amount = 28
+	puddle_splash.lifetime = 0.34
+	puddle_splash.local_coords = false
+	puddle_splash.emitting = false
+	var ps_proc := ParticleProcessMaterial.new()
+	ps_proc.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_RING
+	ps_proc.emission_ring_axis = Vector3.UP
+	ps_proc.emission_ring_height = 0.04
+	ps_proc.emission_ring_radius = 0.24
+	ps_proc.emission_ring_inner_radius = 0.10
+	ps_proc.direction = Vector3(0.0, 1.0, 0.0)
+	ps_proc.spread = 48.0
+	ps_proc.initial_velocity_min = 1.4
+	ps_proc.initial_velocity_max = 2.9
+	ps_proc.gravity = Vector3(0.0, -10.5, 0.0)
+	puddle_splash.process_material = ps_proc
+	var ps_grad := Gradient.new()
+	ps_grad.offsets = PackedFloat32Array([0.0, 0.45, 1.0])
+	ps_grad.colors = PackedColorArray([Color(0.82, 0.90, 0.98, 0.55), Color(0.75, 0.86, 0.96, 0.28), Color(0.72, 0.84, 0.94, 0.0)])
+	var ps_tex := GradientTexture2D.new()
+	ps_tex.width = 32; ps_tex.height = 32
+	ps_tex.fill = GradientTexture2D.FILL_RADIAL
+	ps_tex.fill_from = Vector2(0.5, 0.5); ps_tex.fill_to = Vector2(0.5, 0.0)
+	ps_tex.gradient = ps_grad
+	var ps_mesh := QuadMesh.new()
+	ps_mesh.size = Vector2(0.14, 0.14)
+	var ps_mat := StandardMaterial3D.new()
+	ps_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	ps_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	ps_mat.albedo_texture = ps_tex
+	ps_mat.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+	ps_mesh.material = ps_mat
+	puddle_splash.draw_pass_1 = ps_mesh
+	add_child(puddle_splash)
+
+	# Earthy off-road footstep dust
+	dirt_dust = GPUParticles3D.new()
+	dirt_dust.name = "PlayerDirtDust"
+	dirt_dust.position = Vector3(0.0, 0.08, 0.0)
+	dirt_dust.amount = 24
+	dirt_dust.lifetime = 0.55
+	dirt_dust.local_coords = false
+	dirt_dust.emitting = false
+	var dd_proc := ParticleProcessMaterial.new()
+	dd_proc.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_SPHERE
+	dd_proc.emission_sphere_radius = 0.28
+	dd_proc.direction = Vector3(0.0, 0.6, 0.0)
+	dd_proc.spread = 60.0
+	dd_proc.initial_velocity_min = 0.6
+	dd_proc.initial_velocity_max = 1.6
+	dd_proc.gravity = Vector3(0.0, -0.4, 0.0)
+	dirt_dust.process_material = dd_proc
+	var dd_mesh := QuadMesh.new()
+	dd_mesh.size = Vector2(0.28, 0.28)
+	var dd_mat := StandardMaterial3D.new()
+	dd_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	dd_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	dd_mat.albedo_color = Color(0.56, 0.44, 0.30, 0.36)
+	dd_mat.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+	dd_mesh.material = dd_mat
+	dirt_dust.draw_pass_1 = dd_mesh
+	add_child(dirt_dust)
+
+func _play_anim(anim_name: String, blend_t: float = 0.18) -> void:
+	if anim_player == null or current_anim == anim_name:
+		return
+	if anim_player.has_animation(anim_name):
+		anim_player.play(anim_name, blend_t)
+		current_anim = anim_name
+
+func activate_at(pos: Vector3, yaw: float, inherit_vel: Vector3 = Vector3.ZERO) -> void:
+	is_active = true
+	visible = true
+	global_position = pos
+	rotation.y = yaw
+	cam_yaw = yaw
+	cam_pitch = 0.24
+	velocity = Vector3(inherit_vel.x * 0.65, 0.0, inherit_vel.z * 0.65)
+	_play_anim("Idle", 0.05)
+
+func deactivate() -> void:
+	is_active = false
+	visible = false
+	if is_instance_valid(puddle_splash): puddle_splash.emitting = false
+	if is_instance_valid(dirt_dust): dirt_dust.emitting = false
+
+func step_on_foot(dt: float, world, car_pos: Vector3, weather: float, puddle_level: float, daylight: float) -> void:
+	if not is_active:
+		return
+
+	# Read movement input relative to player orbit camera
+	var fwd_in := (1.0 if Input.is_physical_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP) else 0.0) - (1.0 if Input.is_physical_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN) else 0.0)
+	var right_in := (1.0 if Input.is_physical_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT) else 0.0) - (1.0 if Input.is_physical_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT) else 0.0)
+	var sprinting_req := Input.is_physical_key_pressed(KEY_SHIFT)
+	var crouching := Input.is_physical_key_pressed(KEY_C)
+	var jump_pressed := Input.is_physical_key_pressed(KEY_SPACE)
+
+	var cam_fwd := Vector3(-sin(cam_yaw), 0.0, -cos(cam_yaw))
+	var cam_right := Vector3(cos(cam_yaw), 0.0, -sin(cam_yaw))
+	var move_dir := (cam_fwd * fwd_in + cam_right * right_in)
+	var moving := move_dir.length_squared() > 0.01
+	if moving:
+		move_dir = move_dir.normalized()
+
+	# Stamina & exhaustion gating (CEO lock: 9.5/s drain, 15% lockout, 28% unlock)
+	var sprinting := sprinting_req and moving and (not crouching) and (not exhausted) and stamina > 1.0
+	if sprinting:
+		stamina = maxf(0.0, stamina - STAMINA_DRAIN_SPRINT * dt)
+		if stamina <= 15.0:
+			exhausted = true
+	else:
+		stamina = minf(100.0, stamina + (STAMINA_REGEN_WALK if moving else STAMINA_REGEN_IDLE) * dt)
+		if exhausted and stamina >= 28.0:
+			exhausted = false
+
+	# Injury slows movement slightly & regenerates slowly after 4s unhurt
+	hurt_timer = maxf(0.0, hurt_timer - dt)
+	if hurt_timer <= 0.0 and player_health < 100.0:
+		player_health = minf(100.0, player_health + 6.5 * dt)
+	var injury_mult := lerpf(0.76, 1.0, clampf(player_health / 60.0, 0.0, 1.0))
+
+	var target_spd := (CROUCH_SPEED if crouching else (RUN_SPEED if sprinting else WALK_SPEED)) * injury_mult
+	var target_vel_xz := move_dir * target_spd if moving else Vector3.ZERO
+	# Grounded exponential inertia (weighty acceleration & settle after stop)
+	var accel_rate := 8.5 if moving else 11.5
+	velocity.x = lerpf(velocity.x, target_vel_xz.x, minf(1.0, dt * accel_rate))
+	velocity.z = lerpf(velocity.z, target_vel_xz.z, minf(1.0, dt * accel_rate))
+
+	# Ground height: support standing on terrain, paved road, OR climbing onto the car hood/roof!
+	var ground_y := float(world.ground_height(global_position.x, global_position.z)) + 0.05
+	var near = world.find_closest_road(global_position)
+	if absf(near.lateral) <= 6.2:
+		ground_y = maxf(ground_y, near.pos.y + 0.04)
+	# Standable car roof/hood check (jump onto car!)
+	var cdx := global_position.x - car_pos.x
+	var cdz := global_position.z - car_pos.z
+	var on_car_now := false
+	if (cdx * cdx + cdz * cdz) < 4.8 and global_position.y >= car_pos.y + 0.95:
+		ground_y = maxf(ground_y, car_pos.y + 1.38)
+		on_car_now = true
+	on_car_surface = on_car_now
+
+	var grounded := global_position.y <= ground_y + 0.08
+	if grounded:
+		global_position.y = ground_y
+		if velocity.y < 0.0:
+			velocity.y = 0.0
+		if jump_pressed and stamina >= STAMINA_JUMP_COST:
+			# Auto-vault higher if jumping right next to guardrail or car!
+			var near_fence: bool = absf(absf(near.lateral) - 6.8) < 1.35
+			var near_car: bool = (cdx * cdx + cdz * cdz) < 6.8
+			velocity.y = JUMP_VEL * (1.28 if (near_fence or near_car) else 1.0)
+			stamina = maxf(0.0, stamina - STAMINA_JUMP_COST)
+	else:
+		velocity.y -= GRAVITY * dt
+
+	global_position += velocity * dt
+	if global_position.y < ground_y:
+		global_position.y = ground_y
+		velocity.y = 0.0
+
+	# Solid tree-trunk collisions on foot too!
+	var tree_hit: Dictionary = world.check_tree_collision(global_position.x, global_position.z, 0.45)
+	if bool(tree_hit["hit"]):
+		var tn: Vector3 = tree_hit["normal"]
+		var pen: float = float(tree_hit["penetration"])
+		global_position.x += tn.x * pen
+		global_position.z += tn.z * pen
+
+	# Smoothly face movement direction & lean into turns / sprint (GTA weight & inertia)
+	var prev_yaw := rotation.y
+	if moving:
+		var target_yaw := atan2(-move_dir.x, -move_dir.z)
+		rotation.y = lerp_angle(rotation.y, target_yaw, minf(1.0, dt * 10.5))
+	var yaw_delta := wrapf(rotation.y - prev_yaw, -PI, PI) / maxf(dt, 0.001)
+	turn_lean = lerpf(turn_lean, clampf(-yaw_delta * 0.045, -0.18, 0.18), minf(1.0, dt * 8.0))
+	var h_speed_raw := Vector2(velocity.x, velocity.z).length()
+	pitch_lean = lerpf(pitch_lean, clampf(h_speed_raw * 0.015, 0.0, 0.12), minf(1.0, dt * 7.0))
+
+	# Real capsule crouch resizing (1.75m stand <-> 1.18m crouch) instead of crude squash
+	var target_crouch := 1.0 if crouching else 0.0
+	crouch_blend = lerpf(crouch_blend, target_crouch, minf(1.0, dt * 10.0))
+	if col_shape != null and col_shape.shape is CapsuleShape3D:
+		var cap := col_shape.shape as CapsuleShape3D
+		cap.height = lerpf(1.75, 1.18, crouch_blend)
+		col_shape.position.y = cap.height * 0.5
+	if model_root != null:
+		model_root.position.y = -crouch_blend * 0.24
+		model_root.rotation = Vector3(-pitch_lean, 0.0, turn_lean)
+
+	# Heavy breathing phase driven by stamina exhaustion & injury
+	var breath_rate := lerpf(1.5, 4.4, clampf(1.0 - stamina / 100.0, 0.0, 1.0))
+	breath_phase = fposmod(breath_phase + breath_rate * dt, TAU)
+
+	# Skeletal animation state machine (Idle / Walk / Run)
+	var h_speed := Vector2(velocity.x, velocity.z).length()
+	if h_speed > 5.0:
+		_play_anim("Run", 0.16)
+	elif h_speed > 0.35:
+		_play_anim("Walk", 0.16)
+	else:
+		_play_anim("Idle", 0.22)
+
+	# Environmental effects: splash & ripple the ACTUAL water ONLY when stepping inside a puddle!
+	var sinfo: Dictionary = world.get_surface_info(global_position, near.lateral)
+	var sname: String = str(sinfo["name"])
+	var in_real_puddle: bool = (sname == "Asphalt") and (puddle_level > 0.20) and grounded and bool(world.is_point_in_puddle(global_position.x, global_position.z))
+	var moving_in_puddle: bool = in_real_puddle and (h_speed > 0.65)
+
+	# Drive expanding ripples directly on the water puddle surface shader at the player's feet!
+	if world.water_mat != null:
+		if moving_in_puddle:
+			var r_arr := PackedVector3Array([
+				Vector3(0.0, 0.0, clampf(h_speed / 5.0, 0.45, 1.25)),
+				Vector3.ZERO, Vector3.ZERO, Vector3.ZERO
+			])
+			world.water_mat.set_shader_parameter("car_pos", global_position)
+			world.water_mat.set_shader_parameter("car_speed", h_speed * 2.2)
+			world.water_mat.set_shader_parameter("tire_ripples", r_arr)
+		elif in_real_puddle:
+			world.water_mat.set_shader_parameter("tire_ripples", PackedVector3Array([Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, Vector3.ZERO]))
+
+	if weather > 0.12:
+		wet_level = minf(1.0, wet_level + dt * (0.08 + weather * 0.12))
+	else:
+		wet_level = maxf(0.0, wet_level - dt * lerpf(0.008, 0.05, daylight))
+
+	if sname != "Asphalt" and h_speed > 0.4 and grounded:
+		dirt_level = minf(1.0, dirt_level + dt * 0.14)
+	elif moving_in_puddle:
+		# Real puddles wash off dirt naturally!
+		dirt_level = maxf(0.0, dirt_level - dt * 0.28)
+
+	if is_instance_valid(puddle_splash):
+		puddle_splash.emitting = moving_in_puddle
+	if is_instance_valid(dirt_dust):
+		dirt_dust.emitting = (sname != "Asphalt") and (h_speed > 1.2) and grounded
+
+	# Apply live wetting darkening/gloss & earthy dirt tint onto character materials
+	for i in range(body_mats.size()):
+		var mat := body_mats[i]
+		var base_c := base_albedos[i]
+		var wet_c := base_c * lerpf(1.0, 0.62, wet_level)
+		var final_c := wet_c.lerp(Color(0.42, 0.31, 0.20), dirt_level * 0.45)
+		mat.albedo_color = final_c
+		mat.roughness = lerpf(0.82, 0.22, wet_level)

@@ -1,0 +1,22 @@
+# Godot 4 cache & temporary files
+.godot/
+*.tmp
+*.log
+_test_*.gd
+_inspect_*.gd
+_chk_*.gd
+_list_*.gd
+
+# Exported binaries (build locally via Godot 4.8)
+dist/
+*.exe
+*.pck
+*.tpz
+
+# Oversized iOS static libraries (restore from EffekseerForGodot4 1.80.7 release if targeting iOS)
+addons/effekseer/bin/ios/
+addons/effekseer/bin/macos/
+addons/effekseer/bin/android/
+addons/terrain_3d/bin/*.ios.*
+addons/terrain_3d/bin/*.macos.*
+addons/terrain_3d/bin/*.android.*
