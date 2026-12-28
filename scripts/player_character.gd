@@ -34,9 +34,14 @@ var pitch_lean := 0.0
 var breath_phase := 0.0
 var on_car_surface := false
 var step_timer := 0.0
+var step_is_left := false
 var cam_yaw := 0.0
 var cam_pitch := 0.24
 var is_active := false
+var decal_pool = null
+var splash_fx = null
+var current_surface_id := "asphalt"
+var _slope_quat := Quaternion.IDENTITY
 
 func _ready() -> void:
 	collision_layer = 8
@@ -137,11 +142,15 @@ func _setup_foot_fx() -> void:
 	ps_tex.fill_from = Vector2(0.5, 0.5); ps_tex.fill_to = Vector2(0.5, 0.0)
 	ps_tex.gradient = ps_grad
 	var ps_mesh := QuadMesh.new()
-	ps_mesh.size = Vector2(0.14, 0.14)
+	ps_mesh.size = Vector2(0.32, 0.36)
 	var ps_mat := StandardMaterial3D.new()
 	ps_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	ps_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	ps_mat.albedo_texture = ps_tex
+	if ResourceLoader.exists("res://assets/splash/dirt_03.png"):
+		ps_mat.albedo_texture = load("res://assets/splash/dirt_03.png") as Texture2D
+	else:
+		ps_mat.albedo_texture = ps_tex
+	ps_mat.albedo_color = Color(0.88, 0.94, 1.0, 0.72)
 	ps_mat.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
 	ps_mesh.material = ps_mat
 	puddle_splash.draw_pass_1 = ps_mesh
@@ -232,8 +241,12 @@ func step_on_foot(dt: float, world, car_pos: Vector3, weather: float, puddle_lev
 	if hurt_timer <= 0.0 and player_health < 100.0:
 		player_health = minf(100.0, player_health + 6.5 * dt)
 	var injury_mult := lerpf(0.76, 1.0, clampf(player_health / 60.0, 0.0, 1.0))
+	var near_surf = world.find_closest_road(global_position)
+	var surf_pre: Dictionary = world.get_surface_info(global_position, near_surf.lateral)
+	current_surface_id = str(surf_pre.get("id", "asphalt"))
+	var foot_drag := float(surf_pre.get("foot_drag", 1.0))
 
-	var target_spd := (CROUCH_SPEED if crouching else (RUN_SPEED if sprinting else WALK_SPEED)) * injury_mult
+	var target_spd := (CROUCH_SPEED if crouching else (RUN_SPEED if sprinting else WALK_SPEED)) * injury_mult * foot_drag
 	var target_vel_xz := move_dir * target_spd if moving else Vector3.ZERO
 	# Grounded exponential inertia (weighty acceleration & settle after stop)
 	var accel_rate := 8.5 if moving else 11.5
@@ -273,13 +286,22 @@ func step_on_foot(dt: float, world, car_pos: Vector3, weather: float, puddle_lev
 		global_position.y = ground_y
 		velocity.y = 0.0
 
-	# Solid tree-trunk collisions on foot too!
+	# Solid tree-trunk & town-building collisions + world bounds on foot!
 	var tree_hit: Dictionary = world.check_tree_collision(global_position.x, global_position.z, 0.45)
 	if bool(tree_hit["hit"]):
 		var tn: Vector3 = tree_hit["normal"]
 		var pen: float = float(tree_hit["penetration"])
 		global_position.x += tn.x * pen
 		global_position.z += tn.z * pen
+	var bldg_hit: Dictionary = world.check_building_collision(global_position.x, global_position.z, 0.48)
+	if bool(bldg_hit["hit"]):
+		var bn: Vector3 = bldg_hit["normal"]
+		var b_pen: float = float(bldg_hit["penetration"])
+		global_position.x += bn.x * b_pen
+		global_position.z += bn.z * b_pen
+	var p_clamped: Vector3 = world.clamp_to_world_bounds(global_position, 32.0)
+	global_position.x = p_clamped.x
+	global_position.z = p_clamped.z
 
 	# Smoothly face movement direction & lean into turns / sprint (GTA weight & inertia)
 	var prev_yaw := rotation.y
@@ -298,41 +320,53 @@ func step_on_foot(dt: float, world, car_pos: Vector3, weather: float, puddle_lev
 		var cap := col_shape.shape as CapsuleShape3D
 		cap.height = lerpf(1.75, 1.18, crouch_blend)
 		col_shape.position.y = cap.height * 0.5
+	# Smooth terrain-normal alignment via Quaternion.slerp on steep slopes (never instant snap)
 	if model_root != null:
 		model_root.position.y = -crouch_blend * 0.24
-		model_root.rotation = Vector3(-pitch_lean, 0.0, turn_lean)
+		var g_nrm: Vector3 = world.ground_normal_at(global_position.x, global_position.z) if grounded else Vector3.UP
+		var blend_nrm := Vector3.UP.lerp(g_nrm, 0.55).normalized()
+		var align_q := Quaternion(Vector3.UP, blend_nrm)
+		_slope_quat = _slope_quat.slerp(align_q, minf(1.0, dt * 6.5))
+		var lean_q := Quaternion.from_euler(Vector3(-pitch_lean, 0.0, turn_lean))
+		model_root.basis = Basis(_slope_quat * lean_q)
 
 	# Heavy breathing phase driven by stamina exhaustion & injury
 	var breath_rate := lerpf(1.5, 4.4, clampf(1.0 - stamina / 100.0, 0.0, 1.0))
 	breath_phase = fposmod(breath_phase + breath_rate * dt, TAU)
 
-	# Skeletal animation state machine (Idle / Walk / Run)
+	# Skeletal animation state machine (Idle / Walk / Run) scaled by surface foot_drag
 	var h_speed := Vector2(velocity.x, velocity.z).length()
-	if h_speed > 5.0:
+	if anim_player != null:
+		anim_player.speed_scale = lerpf(0.75, 1.0, clampf(foot_drag, 0.5, 1.0))
+	if h_speed > 5.0 * foot_drag:
 		_play_anim("Run", 0.16)
 	elif h_speed > 0.35:
 		_play_anim("Walk", 0.16)
 	else:
 		_play_anim("Idle", 0.22)
 
-	# Environmental effects: splash & ripple the ACTUAL water ONLY when stepping inside a puddle!
+	# Environmental effects: splash & ripple the ACTUAL water ONLY when stepping inside a puddle or water ford!
 	var sinfo: Dictionary = world.get_surface_info(global_position, near.lateral)
 	var sname: String = str(sinfo["name"])
-	var in_real_puddle: bool = (sname == "Asphalt") and (puddle_level > 0.20) and grounded and bool(world.is_point_in_puddle(global_position.x, global_position.z))
+	var water_depth: float = float(world.get_water_depth_at(global_position))
+	var in_real_puddle: bool = (water_depth > 0.02) or ((sname == "Asphalt") and (puddle_level > 0.20) and grounded and bool(world.is_point_in_puddle(global_position.x, global_position.z)))
 	var moving_in_puddle: bool = in_real_puddle and (h_speed > 0.65)
 
-	# Drive expanding ripples directly on the water puddle surface shader at the player's feet!
-	if world.water_mat != null:
+	# Cadenced footsteps: trigger shared ring-buffer ripples, droplet splashes, and normal-mapped Decal footprints
+	step_timer -= dt
+	if grounded and h_speed > 0.45 and step_timer <= 0.0:
+		step_is_left = not step_is_left
+		step_timer = clampf(0.56 - h_speed * 0.036, 0.24, 0.54)
 		if moving_in_puddle:
-			var r_arr := PackedVector3Array([
-				Vector3(0.0, 0.0, clampf(h_speed / 5.0, 0.45, 1.25)),
-				Vector3.ZERO, Vector3.ZERO, Vector3.ZERO
-			])
-			world.water_mat.set_shader_parameter("car_pos", global_position)
-			world.water_mat.set_shader_parameter("car_speed", h_speed * 2.2)
-			world.water_mat.set_shader_parameter("tire_ripples", r_arr)
-		elif in_real_puddle:
-			world.water_mat.set_shader_parameter("tire_ripples", PackedVector3Array([Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, Vector3.ZERO]))
+			var r_amp := clampf(h_speed / 5.5, 0.45, 1.25)
+			world.add_ripple(global_position, r_amp)
+			if splash_fx != null and is_instance_valid(splash_fx):
+				if splash_fx.has_method("emit_foot_splash"):
+					splash_fx.emit_foot_splash(global_position, move_dir if moving else Vector3.FORWARD, clampf(h_speed / 6.0, 0.35, 1.0))
+				else:
+					splash_fx.emit_splash(global_position, move_dir if moving else Vector3.FORWARD, clampf(h_speed / 6.0, 0.35, 1.0), water_depth > 0.18, 4)
+		elif bool(sinfo.get("footprints", false)) and decal_pool != null and is_instance_valid(decal_pool):
+			decal_pool.stamp_footprint(global_position, rotation.y, step_is_left, str(sinfo.get("id", "dirt")))
 
 	if weather > 0.12:
 		wet_level = minf(1.0, wet_level + dt * (0.08 + weather * 0.12))

@@ -1,5 +1,9 @@
 extends Node3D
 
+const SurfaceType = preload("res://scripts/surface_type.gd")
+const RoadGraph = preload("res://scripts/road_graph.gd")
+const TownGenerator = preload("res://scripts/town_generator.gd")
+
 const N = 513
 const EXTENT = 576.0
 const STEP = 2.25
@@ -24,6 +28,18 @@ var tree_grid: Dictionary = {}
 var puddle_positions: Array[Vector4] = []
 var dirt_mat: StandardMaterial3D
 var _road_hint_idx: int = 0
+var road_graph: RoadGraph
+var town_generator: TownGenerator
+var ford_pos: Vector3 = Vector3.ZERO
+var ford_radius: float = 9.5
+var ford_depth_m: float = 0.34
+var ford_area: Area3D
+var mud_patches: Array[Vector3] = [] # x, z, radius
+var sand_patches: Array[Vector3] = []
+var rock_patches: Array[Vector3] = []
+var _ripple_buf: Array[Vector4] = []
+var _ripple_idx: int = 0
+var _ripple_time: float = 0.0
 
 func load_world() -> void:
 	var f = FileAccess.open("res://data/height.bin", FileAccess.READ)
@@ -52,17 +68,104 @@ func load_world() -> void:
 	surface_noise.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
 	surface_noise.frequency = 0.085
 	surface_noise.fractal_octaves = 3
+	# 1) Plan RoadGraph BEFORE sculpting terrain so town sits cleanly ON TOP of the heightmap!
+	road_graph = RoadGraph.new()
+	add_child(road_graph)
+	road_graph.plan_layout(self)
+	_sculpt_terrain_for_town()
 	build_terrain()
 	build_offroad_trails()
+	road_graph.build_meshes()
 	build_road()
+	town_generator = TownGenerator.new()
+	add_child(town_generator)
+	town_generator.build_town(road_graph)
 	build_forest()
 	build_broadleaf_trees()
 	build_shrubs()
 	build_meadow_flora()
 	build_water()
+	build_water_ford()
+	_init_ripple_buffer()
 	place_scans()
 	build_recast_navigation()
-	print("[World] Physics: %s | FastNoiseLite active | Recast NavigationRegion3D baked | Off-road trails: %d | Tree colliders indexed" % [ProjectSettings.get_setting("physics/3d/physics_engine", "DEFAULT"), offroad_trails.size()])
+	print("[World] Physics: %s | FastNoiseLite active | Recast NavigationRegion3D baked | Off-road trails: %d | RoadGraph segs: %d | Tree colliders indexed" % [ProjectSettings.get_setting("physics/3d/physics_engine", "DEFAULT"), offroad_trails.size(), road_graph.segments.size()])
+
+## Smoothly sculpts the heightmap terrain across the Town plateau and Exit Ramp corridor
+## so ZERO terrain overhangs the town and ZERO trees/mountains float above it!
+func _sculpt_terrain_for_town() -> void:
+	if road_graph == null or road_graph.nodes.is_empty():
+		return
+	var tb: AABB = road_graph.town_bounds
+	var pad_target_y: float = road_graph.town_y - 0.16
+	var skirt := 38.0
+	var ramp_pts := road_graph.ramp_points
+	for iz in range(N):
+		var wz := -EXTENT + float(iz) * STEP
+		for ix in range(N):
+			var wx := -EXTENT + float(ix) * STEP
+			# Compute distance to Town plateau AABB
+			var dx := maxf(0.0, maxf(tb.position.x - wx, wx - (tb.position.x + tb.size.x)))
+			var dz := maxf(0.0, maxf(tb.position.z - wz, wz - (tb.position.z + tb.size.z)))
+			var d_town := sqrt(dx * dx + dz * dz)
+			var w_town := 0.0
+			if d_town <= 14.0:
+				w_town = 1.0
+			elif d_town < 14.0 + skirt:
+				var u := (d_town - 14.0) / skirt
+				w_town = 0.5 * (1.0 + cos(u * PI))
+
+			# Compute smooth corridor blend along the Highway Exit Ramp
+			var w_ramp := 0.0
+			var ramp_y := pad_target_y
+			for r_i in range(ramp_pts.size() - 1):
+				var a: Vector3 = ramp_pts[r_i]
+				var b: Vector3 = ramp_pts[r_i + 1]
+				var ab := Vector2(b.x - a.x, b.z - a.z)
+				var ab2 := maxf(ab.length_squared(), 0.01)
+				var t := clampf(Vector2(wx - a.x, wz - a.z).dot(ab) / ab2, 0.0, 1.0)
+				var closest := Vector2(a.x + ab.x * t, a.z + ab.y * t)
+				var d_r := Vector2(wx, wz).distance_to(closest)
+				if d_r < 24.0:
+					var rw := 1.0 if d_r <= 8.5 else 0.5 * (1.0 + cos(((d_r - 8.5) / 15.5) * PI))
+					if rw > w_ramp:
+						w_ramp = rw
+						ramp_y = lerpf(a.y, b.y, t) - 0.14
+
+			if w_town > 0.001 or w_ramp > 0.001:
+				var idx := iz * N + ix
+				var orig_y := heights[idx]
+				var blended := orig_y
+				if w_town >= w_ramp:
+					blended = lerpf(orig_y, pad_target_y, w_town)
+				else:
+					blended = lerpf(orig_y, ramp_y, w_ramp)
+				heights[idx] = blended
+
+func check_building_collision(wx: float, wz: float, radius: float = 1.15) -> Dictionary:
+	if town_generator == null:
+		return {"hit": false}
+	for b in town_generator.building_boxes:
+		var min_x := b.position.x - radius
+		var max_x := b.position.x + b.size.x + radius
+		var min_z := b.position.z - radius
+		var max_z := b.position.z + b.size.z + radius
+		if wx >= min_x and wx <= max_x and wz >= min_z and wz <= max_z:
+			var pen_l := wx - min_x
+			var pen_r := max_x - wx
+			var pen_t := wz - min_z
+			var pen_b := max_z - wz
+			var min_p := minf(minf(pen_l, pen_r), minf(pen_t, pen_b))
+			var n := Vector3.LEFT
+			if min_p == pen_r: n = Vector3.RIGHT
+			elif min_p == pen_t: n = Vector3.FORWARD
+			elif min_p == pen_b: n = Vector3.BACK
+			return {"hit": true, "normal": n, "penetration": min_p + 0.04}
+	return {"hit": false}
+
+func clamp_to_world_bounds(pos: Vector3, margin: float = 28.0) -> Vector3:
+	var lim := EXTENT - margin
+	return Vector3(clampf(pos.x, -lim, lim), pos.y, clampf(pos.z, -lim, lim))
 
 func h(ix:int, iz:int) -> float:
 	return heights[clampi(iz,0,N-1)*N+clampi(ix,0,N-1)]
@@ -187,6 +290,7 @@ func build_road() -> void:
 	# Jolt Physics static collider matching the winding mountain road surface
 	physics_road_body = StaticBody3D.new()
 	physics_road_body.name = "RoadPhysicsBody"
+	physics_road_body.set_meta("surface", "asphalt")
 	var road_faces := PackedVector3Array()
 	var n_pts := road.size()
 	for i in range(n_pts):
@@ -397,14 +501,21 @@ func build_forest() -> void:
 	rng_tree.seed = 8081
 	var cells={}
 	for t in trees:
+		var tx := float(t[0])
+		var tz := float(t[2])
 		# Keep dirt off-road trails clear so players can drive smoothly along them
-		if _is_near_offroad(float(t[0]), float(t[2]), 5.2):
+		if _is_near_offroad(tx, tz, 5.2):
 			continue
-		_register_tree_collider(float(t[0]), float(t[2]), 0.52 * clampf(float(t[3]), 0.7, 1.5))
-		var key=Vector2i(floori(t[0]/64.0),floori(t[2]/64.0))
+		# Gradual forest fade-out approaching Town Outskirts & 0 trees inside town/ramp!
+		if road_graph != null:
+			var dens := road_graph.get_forest_density(tx, tz)
+			if dens <= 0.01 or rng_tree.randf() > dens:
+				continue
+		_register_tree_collider(tx, tz, 0.52 * clampf(float(t[3]), 0.7, 1.5))
+		var key=Vector2i(floori(tx/64.0),floori(tz/64.0))
 		if not cells.has(key):
 			cells[key]=[]
-		cells[key].append(t)
+		cells[key].append([tx, ground_height(tx, tz), tz, t[3], t[4]])
 	for key in cells:
 		for lod in range(2):
 			var mm=MultiMesh.new()
@@ -759,11 +870,133 @@ func _is_near_offroad(wx: float, wz: float, radius: float) -> bool:
 	return false
 
 func get_surface_info(world_pos: Vector3, highway_lat: float) -> Dictionary:
+	# 1) River/ford water crossing takes priority on off-road trails
+	if get_water_depth_at(world_pos) > 0.02:
+		var wst := SurfaceType.get_preset("water")
+		return {"name": wst.display_name, "id": wst.id, "grip": wst.grip_coeff, "bump": wst.bump_mult, "foot_drag": wst.foot_drag, "footprints": false, "tire_tracks": false}
+	# 2) RoadGraph town / exit ramp surfaces
+	if road_graph != null:
+		var rg_hit: Dictionary = road_graph.sample_road_height(world_pos)
+		if bool(rg_hit.get("hit", false)):
+			var sid := str(rg_hit.get("surface", "asphalt"))
+			var rst := SurfaceType.get_preset(sid)
+			return {"name": rst.display_name, "id": rst.id, "grip": rst.grip_coeff, "bump": rst.bump_mult, "foot_drag": rst.foot_drag, "footprints": false, "tire_tracks": false}
+	# 3) Mountain Highway asphalt
 	if absf(highway_lat) <= 6.2:
-		return {"name": "Asphalt", "grip": 1.0, "bump": 1.0}
+		var ast := SurfaceType.get_preset("asphalt")
+		return {"name": ast.display_name, "id": ast.id, "grip": ast.grip_coeff, "bump": ast.bump_mult, "foot_drag": ast.foot_drag, "footprints": false, "tire_tracks": false}
+	# 4) Explicit mud / sand / rock patches along off-road trails
+	for mp in mud_patches:
+		if Vector2(world_pos.x - mp.x, world_pos.z - mp.y).length() <= mp.z:
+			var mst := SurfaceType.get_preset("mud")
+			return {"name": mst.display_name, "id": mst.id, "grip": mst.grip_coeff, "bump": mst.bump_mult, "foot_drag": mst.foot_drag, "footprints": true, "tire_tracks": true}
+	for sp in sand_patches:
+		if Vector2(world_pos.x - sp.x, world_pos.z - sp.y).length() <= sp.z:
+			var sst := SurfaceType.get_preset("sand")
+			return {"name": sst.display_name, "id": sst.id, "grip": sst.grip_coeff, "bump": sst.bump_mult, "foot_drag": sst.foot_drag, "footprints": true, "tire_tracks": true}
+	for rp in rock_patches:
+		if Vector2(world_pos.x - rp.x, world_pos.z - rp.y).length() <= rp.z:
+			var rkst := SurfaceType.get_preset("rock")
+			return {"name": rkst.display_name, "id": rkst.id, "grip": rkst.grip_coeff, "bump": rkst.bump_mult, "foot_drag": rkst.foot_drag, "footprints": false, "tire_tracks": false}
 	if _is_near_offroad(world_pos.x, world_pos.z, 4.4):
-		return {"name": "Dirt Trail", "grip": 0.78, "bump": 2.4}
-	return {"name": "Off-Road", "grip": 0.68, "bump": 3.4}
+		var dst := SurfaceType.get_preset("dirt")
+		return {"name": dst.display_name, "id": dst.id, "grip": dst.grip_coeff, "bump": dst.bump_mult, "foot_drag": dst.foot_drag, "footprints": true, "tire_tracks": true}
+	var ost := SurfaceType.get_preset("dirt")
+	return {"name": "Off-Road", "id": "dirt", "grip": 0.68, "bump": 3.4, "foot_drag": ost.foot_drag, "footprints": true, "tire_tracks": true}
+
+func get_current_zone(world_pos: Vector3, highway_lat: float) -> String:
+	if get_water_depth_at(world_pos) > 0.02:
+		return "Water Ford"
+	if road_graph != null:
+		var rg_hit: Dictionary = road_graph.sample_road_height(world_pos)
+		if bool(rg_hit.get("hit", false)):
+			return str(rg_hit.get("zone", "Town Outskirts"))
+	if absf(highway_lat) <= 7.2:
+		return "Mountain Highway"
+	return "Off-Road Trail"
+
+func get_water_depth_at(world_pos: Vector3) -> float:
+	if ford_radius <= 0.1:
+		return 0.0
+	var d := Vector2(world_pos.x - ford_pos.x, world_pos.z - ford_pos.z).length()
+	if d >= ford_radius:
+		return 0.0
+	var profile := clampf(1.0 - (d / ford_radius), 0.0, 1.0)
+	return ford_depth_m * sqrt(profile)
+
+func _init_ripple_buffer() -> void:
+	_ripple_buf.clear()
+	for _i in range(16):
+		_ripple_buf.append(Vector4(0.0, 0.0, -999.0, 0.0))
+	if water_mat != null:
+		water_mat.set_shader_parameter("ripple_buf", _ripple_buf)
+		water_mat.set_shader_parameter("ripple_time", 0.0)
+
+## Shared ring-buffer ripple trigger called by both vehicle wheels and player footsteps.
+func add_ripple(world_pos: Vector3, amplitude: float = 0.85) -> void:
+	if _ripple_buf.is_empty():
+		_init_ripple_buffer()
+	_ripple_buf[_ripple_idx] = Vector4(world_pos.x, world_pos.z, _ripple_time, clampf(amplitude, 0.05, 1.6))
+	_ripple_idx = (_ripple_idx + 1) % 16
+	if water_mat != null:
+		water_mat.set_shader_parameter("ripple_buf", _ripple_buf)
+
+func tick_ripples(dt: float) -> void:
+	_ripple_time += dt
+	if water_mat != null:
+		water_mat.set_shader_parameter("ripple_time", _ripple_time)
+
+func build_water_ford() -> void:
+	mud_patches.clear()
+	sand_patches.clear()
+	rock_patches.clear()
+	if offroad_trails.is_empty():
+		return
+	var t0: Array = offroad_trails[0]
+	var mid_idx := int(t0.size() * 0.5)
+	ford_pos = t0[mid_idx]
+	var gy := ground_height(ford_pos.x, ford_pos.z)
+	ford_pos.y = gy + 0.14
+
+	# Visual ford water plane sharing the ring-buffer water_ripples shader
+	var ford_mesh := PlaneMesh.new()
+	ford_mesh.size = Vector2(ford_radius * 2.1, ford_radius * 2.1)
+	ford_mesh.subdivide_width = 8
+	ford_mesh.subdivide_depth = 8
+	ford_mesh.material = water_mat
+	var ford_inst := MeshInstance3D.new()
+	ford_inst.name = "OffroadWaterFord"
+	ford_inst.mesh = ford_mesh
+	ford_inst.position = ford_pos
+	ford_inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(ford_inst)
+
+	# Area3D trigger volume with depth & surface metadata
+	ford_area = Area3D.new()
+	ford_area.name = "WaterFordTrigger"
+	ford_area.set_meta("surface", "water")
+	ford_area.set_meta("depth", ford_depth_m)
+	var cs := CollisionShape3D.new()
+	var cyl := CylinderShape3D.new()
+	cyl.radius = ford_radius
+	cyl.height = 1.6
+	cs.shape = cyl
+	ford_area.add_child(cs)
+	ford_area.position = ford_pos
+	add_child(ford_area)
+
+	# Populate explicit Mud, Sand, and Rock patches across the 3 off-road loops
+	for ti in range(offroad_trails.size()):
+		var tr: Array = offroad_trails[ti]
+		if tr.size() < 6:
+			continue
+		var p_mud: Vector3 = tr[int(tr.size() * 0.30)]
+		var p_rock: Vector3 = tr[int(tr.size() * 0.72)]
+		mud_patches.append(Vector3(p_mud.x, p_mud.z, 6.2))
+		rock_patches.append(Vector3(p_rock.x, p_rock.z, 5.5))
+		if ti == 1:
+			var p_sand: Vector3 = tr[int(tr.size() * 0.50)]
+			sand_patches.append(Vector3(p_sand.x, p_sand.z, 7.0))
 
 func is_point_in_puddle(wx: float, wz: float) -> bool:
 	for pd in puddle_positions:
@@ -869,6 +1102,10 @@ func build_broadleaf_trees() -> void:
 			var p: Vector3 = road[i] + right(i) * lat
 			if _is_near_offroad(p.x, p.z, 5.8) or absf(find_closest_road(p).lateral) < 10.5:
 				continue
+			if road_graph != null:
+				var b_dens := road_graph.get_forest_density(p.x, p.z)
+				if b_dens <= 0.01 or rng.randf() > b_dens:
+					continue
 			var gy := ground_height(p.x, p.z)
 			if gy > 46.0: continue
 			var sc := rng.randf_range(0.85, 1.45)

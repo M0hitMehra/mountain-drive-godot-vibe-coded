@@ -8,6 +8,8 @@ uniform vec3 car_pos = vec3(0.0);
 uniform vec2 car_forward = vec2(0.0, -1.0);
 uniform float car_speed = 0.0;
 uniform vec3 tire_ripples[4];
+uniform vec4 ripple_buf[16];
+uniform float ripple_time = 0.0;
 
 varying vec3 v_world_pos;
 varying vec2 v_puddle_seed;
@@ -181,6 +183,33 @@ void fragment() {
 
 		total_grad += (pulse_grad + v_grad) * strength;
 		wake_crest += clamp(abs(v_wave) + abs(pulse_wave) * 0.5, 0.0, 1.0) * strength;
+	}
+
+	// Shared 16-slot ring buffer ripples driven by add_ripple(world_pos, amplitude)
+	// Used by both vehicle wheels AND player footsteps on puddles and river ford crossings.
+	for (int j = 0; j < 16; j++) {
+		vec4 rp = ripple_buf[j];
+		float amp = rp.w;
+		if (amp <= 0.005) {
+			continue;
+		}
+		float age = ripple_time - rp.z;
+		if (age < 0.0 || age > 2.4) {
+			continue;
+		}
+		vec2 d_vec = wp - rp.xy;
+		float d_len = length(d_vec);
+		float ring_rad = age * 2.35;
+		float max_rad = 4.2;
+		if (d_len > max_rad) {
+			continue;
+		}
+		float dr = d_len - ring_rad;
+		float fade = exp(-age * 1.45) * smoothstep(max_rad, 0.25, d_len) * smoothstep(0.0, 0.04, age);
+		float env = exp(-abs(dr) * 6.5) * fade * amp;
+		float w_slope = (cos(dr * 22.0) + 0.4 * cos(dr * 36.0)) * env;
+		total_grad += (d_vec / max(d_len, 0.02)) * w_slope * 0.36;
+		wake_crest += abs(w_slope) * 0.45;
 	}
 
 	// Dampen ripples near ultra-shallow feathered edge & clamp gradient to stop white fleck aliasing.

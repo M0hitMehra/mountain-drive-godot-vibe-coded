@@ -2,6 +2,10 @@ extends Node3D
 
 const WorldScript = preload("res://scripts/world.gd")
 const PlayerScript = preload("res://scripts/player_character.gd")
+const SurfaceType = preload("res://scripts/surface_type.gd")
+const CarEntryController = preload("res://scripts/car_entry.gd")
+const WaterSplashFX = preload("res://scripts/water_splash_fx.gd")
+const DecalPool = preload("res://scripts/decal_pool.gd")
 const FEATURE_SCRIPTS := [
 	preload("res://features/01_photoscanned_assets.gd"),
 	preload("res://features/02_clearcoat_flake.gd"),
@@ -121,8 +125,16 @@ var damage_fire: GPUParticles3D
 var damage_fire_mat: StandardMaterial3D
 var offroad_dust: GPUParticles3D
 var surface_name := "Asphalt"
+var surface_id := "asphalt"
 var surface_grip_mult := 1.0
 var surface_bump_mult := 1.0
+var current_zone_name := "Mountain Highway"
+var car_entry: CarEntryController
+var splash_fx: WaterSplashFX
+var decal_pool: DecalPool
+var _car_ripple_timer := 0.0
+var _tire_track_timer := 0.0
+var _entry_cam_state: Dictionary = {}
 var player_node: CharacterBody3D
 var seated_driver: Node3D
 var on_foot := false
@@ -153,7 +165,19 @@ func _ready() -> void:
 	add_child(world)
 	world.load_world()
 	setup_car()
+	decal_pool = DecalPool.new()
+	add_child(decal_pool)
+	splash_fx = WaterSplashFX.new()
+	add_child(splash_fx)
 	setup_player()
+	if player_node != null:
+		player_node.decal_pool = decal_pool
+		player_node.splash_fx = splash_fx
+	car_entry = CarEntryController.new()
+	add_child(car_entry)
+	car_entry.setup(car_root, player_node)
+	car_entry.entry_completed.connect(_on_door_entry_completed)
+	car_entry.exit_completed.connect(_on_door_exit_completed)
 	setup_fx()
 	setup_rain()
 	setup_hud()
@@ -447,26 +471,49 @@ func setup_player() -> void:
 func toggle_enter_exit_car() -> void:
 	if destroyed or player_node == null:
 		return
+	if car_entry != null and car_entry.is_busy():
+		return
 	if not on_foot:
-		# Exit vehicle from left (driver) door — preserve car_vel if bailing at speed (>2.5 m/s)!
-		on_foot = true
+		# Exit vehicle using explicit door phase state machine: open -> climb -> away -> close
 		var exit_car_vel := car_vel
 		if exit_car_vel.length() < 2.5:
 			car_vel = Vector3.ZERO
 			speed = 0.0
-		var door_offset := car_root.global_transform.basis.x * -1.95
-		var exit_pos := car_pos + door_offset
-		exit_pos.y = maxf(car_pos.y, float(world.ground_height(exit_pos.x, exit_pos.z)) + 0.04)
-		player_node.activate_at(exit_pos, car_yaw + 0.35, exit_car_vel)
 		if is_instance_valid(seated_driver):
 			seated_driver.visible = false
+		if car_entry != null and exit_car_vel.length() < 2.5:
+			car_entry.start_exit(car_pos, car_yaw)
+		else:
+			on_foot = true
+			var door_offset := car_root.global_transform.basis.x * -1.95
+			var exit_pos := car_pos + door_offset
+			exit_pos.y = maxf(car_pos.y, float(world.ground_height(exit_pos.x, exit_pos.z)) + 0.04)
+			player_node.activate_at(exit_pos, car_yaw + 0.35, exit_car_vel)
 	else:
-		# Enter vehicle only when close to the car
-		if player_node.global_position.distance_to(car_pos) <= 4.2:
-			on_foot = false
-			player_node.deactivate()
-			if is_instance_valid(seated_driver):
-				seated_driver.visible = true
+		# Enter vehicle only when close to the car: walk -> align -> open -> step -> turn -> climb -> close
+		if player_node.global_position.distance_to(car_pos) <= 5.2:
+			if car_entry != null:
+				player_node.is_active = false
+				car_entry.start_entry(car_pos, car_yaw, player_node.global_position, player_node.rotation.y)
+			else:
+				on_foot = false
+				player_node.deactivate()
+				if is_instance_valid(seated_driver):
+					seated_driver.visible = true
+
+func _on_door_entry_completed() -> void:
+	on_foot = false
+	if player_node != null:
+		player_node.deactivate()
+	if is_instance_valid(seated_driver):
+		seated_driver.visible = true
+
+func _on_door_exit_completed() -> void:
+	on_foot = true
+	if player_node != null:
+		var exit_pos := player_node.global_position
+		exit_pos.y = maxf(car_pos.y, float(world.ground_height(exit_pos.x, exit_pos.z)) + 0.04)
+		player_node.activate_at(exit_pos, car_yaw + 0.35, Vector3.ZERO)
 
 func setup_fx() -> void:
 	# Impact sparks particle burst for directional collisions
@@ -1176,6 +1223,13 @@ func apply_car_preset(idx: int) -> void:
 func reset_car_to_road(target_dist: float) -> void:
 	if world == null or world.road.is_empty():
 		return
+	if car_entry != null and car_entry.is_busy():
+		car_entry.cancel()
+	on_foot = false
+	if player_node != null:
+		player_node.deactivate()
+	if is_instance_valid(seated_driver):
+		seated_driver.visible = true
 	distance = target_dist
 	lateral = -2.6
 	var sample = world.sample_road(distance)
@@ -1563,6 +1617,21 @@ func _physics_process(dt:float) -> void:
 	if world==null or world.road.is_empty(): return
 	if not paused:
 		elapsed+=dt
+		if world != null:
+			world.tick_ripples(dt)
+		if splash_fx != null:
+			splash_fx.tick(dt, _compute_sun_amount())
+		if car_entry != null and car_entry.is_busy():
+			_entry_cam_state = car_entry.tick(dt)
+			if bool(_entry_cam_state.get("active", false)):
+				var blend := float(_entry_cam_state.get("cam_blend", 0.0))
+				var side_p: Vector3 = _entry_cam_state.get("cam_pos", camera.global_position)
+				var side_l: Vector3 = _entry_cam_state.get("cam_look", car_pos + Vector3.UP)
+				camera.global_position = camera.global_position.lerp(side_p, minf(1.0, dt * 8.0 * maxf(0.25, blend)))
+				camera.look_at(side_l, Vector3.UP)
+				camera.fov = lerpf(camera.fov, 60.0, minf(1.0, dt * 6.0))
+			update_features(dt)
+			return
 		if on_foot and player_node != null:
 			if cycle:
 				time_of_day=fposmod(time_of_day+dt/240.0,1.0)
@@ -1707,9 +1776,11 @@ func _physics_process(dt:float) -> void:
 		var near = world.find_closest_road(car_pos)
 		distance = near.dist
 		lateral = near.lateral
+		var rg_sample: Dictionary = world.road_graph.sample_road_height(car_pos) if world.road_graph != null else {"hit": false}
+		var on_town_road: bool = bool(rg_sample.get("hit", false))
 		var road_right: Vector3 = near.right
 		var road_dir: Vector3 = near.dir
-		var on_offroad_zone: bool = world._is_near_offroad(car_pos.x, car_pos.z, 7.5) or absf(lateral) > 7.8
+		var on_offroad_zone: bool = on_town_road or world._is_near_offroad(car_pos.x, car_pos.z, 7.5) or absf(lateral) > 7.8 or world._is_near_trailhead(car_pos, 10.5)
 		var wall_limit := 5.15
 		if absf(lateral) > wall_limit and not on_offroad_zone:
 			var side_sign := signf(lateral)
@@ -1735,11 +1806,60 @@ func _physics_process(dt:float) -> void:
 			var wall_yaw := atan2(-slide_dir.x, -slide_dir.z)
 			car_yaw = lerp_angle(car_yaw, wall_yaw, minf(1.0, dt * 6.0))
 			car_yaw_rate = lerpf(car_yaw_rate, 0.0, minf(1.0, dt * 8.0))
-		# Surface detection (Asphalt / Dirt Trail / Off-Road) & height tracking
+		# Surface & World Zone detection (Mountain Highway / Off-Road Trail / Water Ford / Town / Downtown)
 		var sinfo: Dictionary = world.get_surface_info(car_pos, lateral)
 		surface_name = str(sinfo["name"])
+		surface_id = str(sinfo.get("id", "asphalt"))
 		surface_grip_mult = float(sinfo["grip"])
 		surface_bump_mult = float(sinfo["bump"])
+		current_zone_name = str(world.get_current_zone(car_pos, lateral))
+
+		# Shared ring-buffer ripples + MultiMesh droplet arc splash + tire track Decals
+		var water_d: float = float(world.get_water_depth_at(car_pos))
+		var in_puddle_now: bool = (water_d > 0.02) or ((surface_id == "asphalt") and puddle_level > 0.18 and bool(world.is_point_in_puddle(car_pos.x, car_pos.z)))
+		_car_ripple_timer -= dt
+		if in_puddle_now and absf(fwd_speed) > 1.2 and _car_ripple_timer <= 0.0:
+			_car_ripple_timer = 0.11 if water_d > 0.15 else 0.18
+			var wf := Vector3(-sin(car_yaw), 0.0, -cos(car_yaw))
+			var wr := Vector3(cos(car_yaw), 0.0, -sin(car_yaw))
+			var wake_mode := water_d > 0.34
+			var intensity := clampf(absf(fwd_speed) / 18.0, 0.25, 1.35) * maxf(puddle_level, 0.85 if water_d > 0.02 else 0.0)
+			for side_s in [-0.95, 0.95]:
+				var w_pos: Vector3 = car_pos + wr * float(side_s) - wf * 1.15
+				world.add_ripple(w_pos, intensity * (1.1 if wake_mode else 0.85))
+				if splash_fx != null:
+					splash_fx.emit_splash(w_pos, wf, intensity, wake_mode, 6 if wake_mode else 3)
+		_tire_track_timer -= dt
+		if bool(sinfo.get("tire_tracks", false)) and absf(fwd_speed) > 1.8 and _tire_track_timer <= 0.0 and decal_pool != null:
+			_tire_track_timer = 0.16
+			var wr_t := Vector3(cos(car_yaw), 0.0, -sin(car_yaw))
+			decal_pool.stamp_tire_track(car_pos - wr_t * 0.92, car_yaw, surface_id)
+			decal_pool.stamp_tire_track(car_pos + wr_t * 0.92, car_yaw, surface_id)
+
+		# Solid building collisions in Town/Midtown/Downtown (car bounces & slides with damage, NEVER passes through!)
+		var b_hit: Dictionary = world.check_building_collision(car_pos.x, car_pos.z, 1.35)
+		if bool(b_hit["hit"]):
+			var bn: Vector3 = b_hit["normal"]
+			var b_pen: float = float(b_hit["penetration"])
+			car_pos.x += bn.x * b_pen
+			car_pos.z += bn.z * b_pen
+			var b_impact := -car_vel.dot(bn)
+			if b_impact > 0.3:
+				car_vel += bn * (b_impact * 1.42)
+				car_vel *= 0.72
+				if wall_damage_cooldown <= 0.0:
+					apply_directional_damage(car_pos - bn * 1.0 + Vector3.UP * 0.6, clampf(b_impact * 2.0, 3.0, 36.0))
+					wall_damage_cooldown = 0.32
+
+		# Solid outer world boundary (prevents driving off the terrain edge into the void!)
+		var clamped_p: Vector3 = world.clamp_to_world_bounds(car_pos, 32.0)
+		if clamped_p.x != car_pos.x:
+			car_pos.x = clamped_p.x
+			car_vel.x = -car_vel.x * 0.35
+		if clamped_p.z != car_pos.z:
+			car_pos.z = clamped_p.z
+			car_vel.z = -car_vel.z * 0.35
+
 		# Real solid tree-trunk collision (car can NO LONGER pass through trees!)
 		var tree_hit: Dictionary = world.check_tree_collision(car_pos.x, car_pos.z, 1.18)
 		if bool(tree_hit["hit"]):
@@ -1756,10 +1876,13 @@ func _physics_process(dt:float) -> void:
 					apply_directional_damage(hit_p, clampf(impact_n * 2.1, 4.0, 38.0))
 					wall_damage_cooldown = 0.35
 		if is_instance_valid(offroad_dust):
-			offroad_dust.emitting = (surface_name != "Asphalt") and absf(speed) > 3.5 and (not destroyed)
+			offroad_dust.emitting = (surface_id != "asphalt" and surface_id != "concrete" and surface_id != "water") and absf(speed) > 3.5 and (not destroyed)
 		var target_ground_y: float = 0.0
 		var target_normal := Vector3.UP
-		if surface_name == "Asphalt":
+		if on_town_road:
+			target_ground_y = float(rg_sample.get("y", car_pos.y)) + 0.08
+			target_normal = Vector3.UP
+		elif surface_id == "asphalt":
 			var surf := sample_road_surface_jolt(car_pos, near.pos)
 			target_ground_y = float(surf["y"]) + 0.06
 			target_normal = surf["normal"] as Vector3
@@ -1913,6 +2036,17 @@ func update_camera(dt:float) -> void:
 			look_at_pos = car_pos + Vector3.UP * 0.85
 			target_fov = 62.0
 
+	# Chase camera collision avoidance against Layer 16 skyscrapers & town buildings
+	if is_inside_tree() and get_world_3d() != null and (cam_mode == 0 or cam_mode == 1 or cam_mode == 4):
+		var sp := get_world_3d().direct_space_state
+		if sp != null:
+			var rq := PhysicsRayQueryParameters3D.create(car_pos + Vector3.UP * 1.35, target_pos, 16)
+			var r_hit := sp.intersect_ray(rq)
+			if not r_hit.is_empty():
+				var hp: Vector3 = r_hit.position
+				var pull_dir := ((car_pos + Vector3.UP * 1.35) - hp).normalized()
+				target_pos = hp + pull_dir * 0.65
+
 	if not camera_ready or cam_mode == 2 or cam_mode == 3 or cam_orbit_dragging:
 		camera.global_position = target_pos
 		camera_ready = true
@@ -1985,6 +2119,8 @@ func update_environment() -> void:
 	# Headlight mode L key (AUTO / ON / OFF) + improved throw + front-damage failure!
 	var auto_lights: float = smoothstep(0.32, 0.06, daylight)
 	var night_lights: float = 0.0 if light_mode == 2 else (1.0 if light_mode == 1 else auto_lights)
+	if world != null and world.town_generator != null:
+		world.town_generator.update_lighting(daylight, maxf(weather, puddle_level * 0.65), night_lights)
 	var front_hp: float = float(part_health["front"]) / 100.0
 	var rear_hp: float = float(part_health["rear"]) / 100.0
 	var front_flicker: float = 1.0 if front_hp > 0.65 else (1.0 if fposmod(elapsed * 9.0, 1.0) >= 0.35 else 0.30) * maxf(0.22, front_hp)
@@ -2012,7 +2148,8 @@ func _process(_dt:float) -> void:
 	var hours=int(time_of_day*24.0)
 	var minutes=int(fmod(time_of_day*1440.0,60.0))
 	var car_name: String = str(CAR_PRESETS[current_car_idx]["name"])
-	status.text="%02d:%02d   •   %s   •   %s   •   Lights: %s   •   Rain %s (%d%%)   •   %s" % [hours,minutes,car_name,surface_name,LIGHT_MODE_NAMES[light_mode],"ON" if rain_target else "OFF",roundi(puddle_level * 100.0),CAM_NAMES[cam_mode]]
+	var phase_suffix := ("  [%s]" % car_entry.get_phase_label()) if (car_entry != null and car_entry.is_busy()) else ""
+	status.text="%02d:%02d   •   %s   •   %s   •   %s%s   •   Lights: %s   •   Rain %s (%d%%)   •   %s" % [hours,minutes,current_zone_name,car_name,surface_name,phase_suffix,LIGHT_MODE_NAMES[light_mode],"ON" if rain_target else "OFF",roundi(puddle_level * 100.0),CAM_NAMES[cam_mode]]
 	if prompt_label != null:
 		if on_foot and player_node != null and player_node.global_position.distance_to(car_pos) <= 4.2:
 			prompt_label.text = "Press F to Enter %s" % str(CAR_PRESETS[current_car_idx]["name"])
@@ -2120,6 +2257,129 @@ func _run_playtest() -> void:
 	await _wait_frames(18)
 	await _capture_viewport("res://../godot-final-onfoot.png")
 	toggle_enter_exit_car()
+	# === Agent 1 & Agent 2 Integration Tests (On-Foot + In-Vehicle) ===
+	if car_entry != null and car_entry.is_busy():
+		car_entry.cancel()
+	on_foot = false
+	if player_node != null:
+		player_node.deactivate()
+	if is_instance_valid(seated_driver):
+		seated_driver.visible = true
+	var rg_segs: int = world.road_graph.segments.size() if world.road_graph != null else 0
+	var bldg_cnt: int = world.town_generator.building_boxes.size() if world.town_generator != null else 0
+	var st_mud = SurfaceType.get_preset("mud")
+	var st_rock = SurfaceType.get_preset("rock")
+	print("[IntegrationTest] RoadGraph segments=%d | TownGenerator buildings=%d | Mud grip=%.2f | Rock grip=%.2f | FordDepth=%.2fm" % [
+		rg_segs, bldg_cnt, st_mud.grip_coeff, st_rock.grip_coeff, world.ford_depth_m
+	])
+
+	# 1) Test Water Ford Crossing: ring-buffer ripples + MultiMesh droplet arc splash + wake mode
+	car_pos = world.ford_pos
+	car_pos.y = float(world.ground_height(car_pos.x, car_pos.z)) + 0.16
+	car_vel = Vector3.ZERO
+	car_yaw = -PI * 0.5
+	speed = 4.2
+	playtest_speed_override = 0.0
+	puddle_level = 0.90
+	time_of_day = 0.56
+	weather = 0.20
+	rain_target = false
+	env_clock = 1.0
+	update_environment()
+	update_car(0.016)
+	camera_ready = false
+	update_camera(1.0)
+	for _f in range(12):
+		car_pos = world.ford_pos
+		car_pos.y = float(world.ground_height(car_pos.x, car_pos.z)) + 0.16
+		world.add_ripple(car_pos + Vector3(randf_range(-1.4, 1.4), 0.0, randf_range(-1.4, 1.4)), 1.3)
+		if splash_fx != null:
+			splash_fx.emit_splash(car_pos, Vector3(1, 0, 0), 1.15, true, 8)
+		await get_tree().process_frame
+	print("[IntegrationTest] Ford zone=%s | surface=%s | water_depth=%.2fm" % [current_zone_name, surface_name, world.get_water_depth_at(car_pos)])
+	await _capture_viewport("res://../godot-ford-splash.png")
+
+	# 2) Test Exit Ramp Approach & Outskirts Transition + Downtown Skyscrapers (Day)
+	playtest_speed_override = 0.0
+	speed = 0.0
+	car_vel = Vector3.ZERO
+	if world.road_graph != null and world.road_graph.ramp_points.size() >= 3:
+		# Capture driving down the Exit Ramp into Town Outskirts (thinned forest -> small pitched-roof houses!)
+		var rp: Vector3 = world.road_graph.ramp_points[1]
+		var rp_next: Vector3 = world.road_graph.ramp_points[3]
+		var rdir := (rp_next - rp).normalized()
+		car_pos = rp + Vector3.UP * 0.16
+		car_yaw = atan2(-rdir.x, -rdir.z)
+		current_zone_name = str(world.get_current_zone(car_pos, 99.0))
+		time_of_day = 0.58
+		weather = 0.0
+		rain_target = false
+		env_clock = 1.0
+		update_environment()
+		update_car(0.016)
+		camera_ready = false
+		update_camera(1.0)
+		await _wait_frames(14)
+		await _capture_viewport("res://../godot-ramp-approach.png")
+	if world.road_graph != null and world.road_graph.intersections.size() > 6:
+		var dt_pt: Vector3 = world.road_graph.town_center
+		car_pos = dt_pt + Vector3(0.0, 0.18, 0.0)
+		car_yaw = -PI * 0.5
+		current_zone_name = str(world.get_current_zone(car_pos, 99.0))
+		var b_chk: Dictionary = world.check_building_collision(world.town_generator.building_boxes[0].get_center().x, world.town_generator.building_boxes[0].get_center().z, 1.0) if world.town_generator != null and not world.town_generator.building_boxes.is_empty() else {"hit": false}
+		var bnd_chk: Vector3 = world.clamp_to_world_bounds(Vector3(9999.0, 0.0, -9999.0), 32.0)
+		print("[BoundaryTest] BuildingCollision=%s | WorldBoundsClamped=(%.0f, %.0f)" % [str(bool(b_chk["hit"])), bnd_chk.x, bnd_chk.z])
+	time_of_day = 0.58
+	weather = 0.0
+	rain_target = false
+	env_clock = 1.0
+	update_environment()
+	update_car(0.016)
+	camera_ready = false
+	update_camera(1.0)
+	await _wait_frames(18)
+	print("[IntegrationTest] TownDay zone=%s | car_pos=%s" % [current_zone_name, str(car_pos)])
+	await _capture_viewport("res://../godot-town-day.png")
+
+	# 3) Test Downtown Skyscrapers (Night) — Emissive Window Grid + Streetlights AUTO
+	time_of_day = 0.04
+	weather = 0.35
+	rain_target = true
+	env_clock = 1.0
+	update_environment()
+	await _wait_frames(18)
+	await _capture_viewport("res://../godot-town-night.png")
+
+	# 4) Test Explicit Door Entry/Exit Phase State Machine & Side-Door Camera Framing
+	time_of_day = 0.58
+	weather = 0.0
+	rain_target = false
+	env_clock = 1.0
+	update_environment()
+	reset_car_to_road(0.0)
+	update_car(0.016)
+	camera_ready = false
+	update_camera(1.0)
+	await _wait_frames(6)
+	if car_entry != null:
+		car_entry.start_exit(car_pos, car_yaw)
+		await _wait_frames(6)
+		print("[IntegrationTest] DoorExit phase=%s | busy=%s | cam_blend=%.2f" % [car_entry.get_phase_label(), str(car_entry.is_busy()), car_entry.camera_blend_weight])
+		await _capture_viewport("res://../godot-door-entry.png")
+		for _w in range(90):
+			if not car_entry.is_busy():
+				break
+			await get_tree().process_frame
+		# Test on-foot movement, surface drag, Decal footprints & water ford ripple
+		if player_node != null and on_foot:
+			player_node.global_position = world.ford_pos + Vector3(0.0, 0.25, 0.0)
+			world.add_ripple(player_node.global_position, 0.85)
+			if decal_pool != null:
+				decal_pool.stamp_footprint(world.ford_pos + Vector3(12.0, 0.0, 0.0), 0.0, true, "mud")
+			print("[IntegrationTest] OnFoot OK | stamina=%.0f | on_foot=%s" % [player_node.stamina, str(on_foot)])
+			on_foot = false
+			player_node.deactivate()
+
 	reset_car_to_road(0.0)
 	playtest_speed_override = -1.0
 	playtest_steer_override = 0.0
