@@ -22,38 +22,68 @@ var _neon_mat: StandardMaterial3D
 var _cone_mat: ShaderMaterial
 var _time: float = 0.0
 
-## Reusable basic procedural 3D car mesh with body, cabin, lights & 4 wheels (Prompt #1)
+## Hard-surface sculpted GT coupe mesh (Prompt #1 & #2: paint, glass, rubber, alloy PBR vertex-colored surfaces)
 static func create_basic_car_mesh(paint_col: Color) -> ArrayMesh:
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var add_box := func(center: Vector3, sz: Vector3, col: Color):
-		var hx := sz.x * 0.5; var hy := sz.y * 0.5; var hz := sz.z * 0.5
+	var add_tapered_box := func(center: Vector3, sz_bot: Vector3, sz_top: Vector3, col: Color, top_offset: Vector3 = Vector3.ZERO):
+		var hxb := sz_bot.x * 0.5; var hzb := sz_bot.z * 0.5; var hy := sz_bot.y * 0.5
+		var hxt := sz_top.x * 0.5; var hzt := sz_top.z * 0.5
 		var p := [
-			center + Vector3(-hx, -hy, -hz), center + Vector3(hx, -hy, -hz),
-			center + Vector3(hx, hy, -hz), center + Vector3(-hx, hy, -hz),
-			center + Vector3(-hx, -hy, hz), center + Vector3(hx, -hy, hz),
-			center + Vector3(hx, hy, hz), center + Vector3(-hx, hy, hz),
+			center + Vector3(-hxb, -hy, -hzb), center + Vector3(hxb, -hy, -hzb),
+			center + top_offset + Vector3(hxt, hy, -hzt), center + top_offset + Vector3(-hxt, hy, -hzt),
+			center + Vector3(-hxb, -hy, hzb), center + Vector3(hxb, -hy, hzb),
+			center + top_offset + Vector3(hxt, hy, hzt), center + top_offset + Vector3(-hxt, hy, hzt),
 		]
 		var faces := [
-			[0,1,2,3,Vector3.FORWARD], [5,4,7,6,Vector3.BACK],
-			[4,0,3,7,Vector3.LEFT], [1,5,6,2,Vector3.RIGHT],
-			[3,2,6,7,Vector3.UP], [4,5,1,0,Vector3.DOWN],
+			[0,1,2,3], [5,4,7,6], [4,0,3,7], [1,5,6,2], [3,2,6,7], [4,5,1,0],
 		]
 		for f in faces:
-			st.set_color(col); st.set_normal(f[4])
-			st.add_vertex(p[f[0]]); st.add_vertex(p[f[1]]); st.add_vertex(p[f[2]])
-			st.add_vertex(p[f[0]]); st.add_vertex(p[f[2]]); st.add_vertex(p[f[3]])
-	add_box.call(Vector3(0, 0.58, 0), Vector3(1.88, 0.56, 4.35), paint_col)
-	add_box.call(Vector3(0, 1.08, 0.15), Vector3(1.56, 0.52, 2.25), Color(0.14, 0.19, 0.26))
-	# Headlights & taillights
-	add_box.call(Vector3(-0.62, 0.62, -2.18), Vector3(0.42, 0.16, 0.08), Color(1.0, 0.95, 0.80))
-	add_box.call(Vector3(0.62, 0.62, -2.18), Vector3(0.42, 0.16, 0.08), Color(1.0, 0.95, 0.80))
-	add_box.call(Vector3(-0.62, 0.62, 2.18), Vector3(0.44, 0.16, 0.08), Color(0.95, 0.12, 0.16))
-	add_box.call(Vector3(0.62, 0.62, 2.18), Vector3(0.44, 0.16, 0.08), Color(0.95, 0.12, 0.16))
-	# 4 wheels
+			var p0: Vector3 = p[int(f[0])]
+			var p1: Vector3 = p[int(f[1])]
+			var p2: Vector3 = p[int(f[2])]
+			var p3: Vector3 = p[int(f[3])]
+			var n: Vector3 = (p2 - p0).cross(p1 - p0).normalized()
+			st.set_color(col); st.set_normal(n)
+			st.add_vertex(p0); st.add_vertex(p1); st.add_vertex(p2)
+			st.add_vertex(p0); st.add_vertex(p2); st.add_vertex(p3)
+
+	var dark_trim := Color(0.08, 0.09, 0.11)
+	var glass_col := Color(0.10, 0.16, 0.24)
+	var rubber_col := Color(0.06, 0.06, 0.07)
+	var alloy_col := Color(0.76, 0.79, 0.84)
+
+	# Sculpted lower chassis + tapered nose hood + rear deck
+	add_tapered_box.call(Vector3(0, 0.52, 0.0), Vector3(1.94, 0.42, 4.48), Vector3(1.86, 0.42, 4.22), paint_col)
+	add_tapered_box.call(Vector3(0, 0.72, -1.28), Vector3(1.82, 0.22, 1.72), Vector3(1.66, 0.22, 1.48), paint_col, Vector3(0, 0, 0.18))
+	add_tapered_box.call(Vector3(0, 0.74, 1.32), Vector3(1.86, 0.24, 1.62), Vector3(1.74, 0.24, 1.38), paint_col, Vector3(0, 0, -0.10))
+	# Flared wheel fenders (4 corners)
+	for fx in [-0.88, 0.88]:
+		for fz in [-1.32, 1.30]:
+			add_tapered_box.call(Vector3(fx, 0.62, fz), Vector3(0.28, 0.34, 0.96), Vector3(0.22, 0.34, 0.82), paint_col)
+	# Raked fastback greenhouse / tinted glass cabin
+	add_tapered_box.call(Vector3(0, 1.02, 0.12), Vector3(1.56, 0.46, 2.30), Vector3(1.24, 0.46, 1.32), glass_col, Vector3(0, 0, 0.22))
+	add_tapered_box.call(Vector3(0, 1.24, 0.24), Vector3(1.24, 0.07, 1.26), Vector3(1.18, 0.07, 1.18), paint_col)
+	# Aero: front splitter, side skirts, rear diffuser & dual exhaust tips
+	add_tapered_box.call(Vector3(0, 0.26, -2.18), Vector3(1.96, 0.07, 0.38), Vector3(1.90, 0.07, 0.32), dark_trim)
+	add_tapered_box.call(Vector3(-0.95, 0.30, 0.0), Vector3(0.14, 0.10, 2.15), Vector3(0.12, 0.10, 2.05), dark_trim)
+	add_tapered_box.call(Vector3(0.95, 0.30, 0.0), Vector3(0.14, 0.10, 2.15), Vector3(0.12, 0.10, 2.05), dark_trim)
+	add_tapered_box.call(Vector3(0, 0.32, 2.20), Vector3(1.68, 0.20, 0.28), Vector3(1.54, 0.20, 0.22), dark_trim)
+	add_tapered_box.call(Vector3(-0.46, 0.34, 2.30), Vector3(0.14, 0.12, 0.16), Vector3(0.14, 0.12, 0.16), alloy_col)
+	add_tapered_box.call(Vector3(0.46, 0.34, 2.30), Vector3(0.14, 0.12, 0.16), Vector3(0.14, 0.12, 0.16), alloy_col)
+	# Rear GT wing spoiler + pylons
+	add_tapered_box.call(Vector3(-0.56, 0.98, 1.98), Vector3(0.06, 0.30, 0.28), Vector3(0.05, 0.30, 0.20), dark_trim)
+	add_tapered_box.call(Vector3(0.56, 0.98, 1.98), Vector3(0.06, 0.30, 0.28), Vector3(0.05, 0.30, 0.20), dark_trim)
+	add_tapered_box.call(Vector3(0, 1.14, 2.02), Vector3(1.82, 0.06, 0.34), Vector3(1.86, 0.06, 0.28), dark_trim)
+	# Recessed headlights & full-width taillight bar
+	add_tapered_box.call(Vector3(-0.62, 0.64, -2.18), Vector3(0.44, 0.11, 0.08), Vector3(0.38, 0.11, 0.06), Color(1.0, 0.96, 0.84))
+	add_tapered_box.call(Vector3(0.62, 0.64, -2.18), Vector3(0.44, 0.11, 0.08), Vector3(0.38, 0.11, 0.06), Color(1.0, 0.96, 0.84))
+	add_tapered_box.call(Vector3(0.0, 0.66, 2.22), Vector3(1.58, 0.09, 0.06), Vector3(1.52, 0.09, 0.06), Color(1.0, 0.14, 0.18))
+	# Rubber tires + bright alloy inner rims (4 wheels)
 	for wx in [-0.90, 0.90]:
-		for wz in [-1.35, 1.35]:
-			add_box.call(Vector3(wx, 0.34, wz), Vector3(0.28, 0.64, 0.64), Color(0.09, 0.09, 0.11))
+		for wz in [-1.34, 1.32]:
+			add_tapered_box.call(Vector3(wx, 0.34, wz), Vector3(0.28, 0.66, 0.66), Vector3(0.26, 0.66, 0.62), rubber_col)
+			add_tapered_box.call(Vector3(wx + signf(wx) * 0.09, 0.34, wz), Vector3(0.14, 0.42, 0.42), Vector3(0.14, 0.42, 0.38), alloy_col)
 	return st.commit()
 
 func populate(road_graph) -> void:
@@ -188,6 +218,111 @@ void fragment() {
 		cone_inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		cone_inst.visibility_range_end = 220.0
 		add_child(cone_inst)
+
+	# 5) Prompt #3: 400 Instanced Palm Trees lining town boulevards & perimeter (2 MultiMesh draw calls!)
+	_build_palm_trees(road_graph, town_segs)
+
+func _build_palm_trees(road_graph, town_segs: Array) -> void:
+	const PALM_COUNT := 400
+	var trunk_mesh := CylinderMesh.new()
+	trunk_mesh.top_radius = 0.14
+	trunk_mesh.bottom_radius = 0.28
+	trunk_mesh.height = 8.4
+	trunk_mesh.radial_segments = 6
+	var trunk_mat := StandardMaterial3D.new()
+	trunk_mat.albedo_color = Color(0.42, 0.31, 0.21)
+	trunk_mat.roughness = 0.94
+	trunk_mesh.material = trunk_mat
+
+	# Arched multi-frond palm crown
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for f_i in range(7):
+		var yaw := TAU * float(f_i) / 7.0
+		var dir := Vector3(cos(yaw), 0.0, sin(yaw))
+		var side := Vector3(-dir.z, 0.0, dir.x) * 0.42
+		var p0 := Vector3(0, 0.1, 0)
+		var p1 := dir * 2.1 + Vector3(0, 0.72, 0)
+		var p2 := dir * 3.8 + Vector3(0, -0.45, 0)
+		st.set_normal(Vector3.UP)
+		st.add_vertex(p0 - side * 0.35); st.add_vertex(p0 + side * 0.35); st.add_vertex(p1 + side)
+		st.add_vertex(p0 - side * 0.35); st.add_vertex(p1 + side); st.add_vertex(p1 - side)
+		st.add_vertex(p1 - side); st.add_vertex(p1 + side); st.add_vertex(p2)
+	var frond_mesh := st.commit()
+	var frond_mat := StandardMaterial3D.new()
+	frond_mat.albedo_color = Color(0.22, 0.48, 0.20)
+	frond_mat.roughness = 0.86
+	frond_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	frond_mesh.surface_set_material(0, frond_mat)
+
+	var mm_tr := MultiMesh.new()
+	mm_tr.transform_format = MultiMesh.TRANSFORM_3D
+	mm_tr.mesh = trunk_mesh
+	mm_tr.instance_count = PALM_COUNT
+	var mm_cr := MultiMesh.new()
+	mm_cr.transform_format = MultiMesh.TRANSFORM_3D
+	mm_cr.mesh = frond_mesh
+	mm_cr.instance_count = PALM_COUNT
+
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 2048
+	var placed := 0
+	var tb: AABB = road_graph.town_bounds
+	var base_y: float = road_graph.town_y
+	# Place palms evenly along town sidewalk outer curbs first, then ring the town perimeter up to 400
+	for seg in town_segs:
+		var delta: Vector3 = seg.b.pos - seg.a.pos
+		var d_n := delta.normalized()
+		var r_v := Vector3(d_n.z, 0.0, -d_n.x).normalized()
+		for k in range(5):
+			if placed >= PALM_COUNT: break
+			var u := (float(k) + 0.5) / 5.0
+			for side in [-1.0, 1.0]:
+				if placed >= PALM_COUNT: break
+				var p: Vector3 = seg.a.pos.lerp(seg.b.pos, u) + r_v * (float(side) * (seg.width * 0.5 + 3.0))
+				var sc := rng.randf_range(0.82, 1.28)
+				var b := Basis(Vector3.UP, rng.randf_range(0, TAU)).rotated(r_v, rng.randf_range(-0.08, 0.08)).scaled(Vector3(sc, sc, sc))
+				mm_tr.set_instance_transform(placed, Transform3D(b, Vector3(p.x, base_y + 4.1 * sc, p.z)))
+				mm_cr.set_instance_transform(placed, Transform3D(b, Vector3(p.x, base_y + 8.1 * sc, p.z)))
+				placed += 1
+	while placed < PALM_COUNT:
+		var ang := rng.randf_range(0.0, TAU)
+		var rad := rng.randf_range(1.02, 1.38)
+		var cx := tb.position.x + tb.size.x * 0.5
+		var cz := tb.position.z + tb.size.z * 0.5
+		var px := cx + cos(ang) * tb.size.x * 0.5 * rad
+		var pz := cz + sin(ang) * tb.size.z * 0.5 * rad
+		# Never spawn perimeter palms on the exit ramp corridor!
+		var on_ramp := false
+		for r_i in range(road_graph.ramp_points.size() - 1):
+			var ra: Vector3 = road_graph.ramp_points[r_i]
+			var rb: Vector3 = road_graph.ramp_points[r_i + 1]
+			var rab := Vector2(rb.x - ra.x, rb.z - ra.z)
+			var rt := clampf(Vector2(px - ra.x, pz - ra.z).dot(rab) / maxf(rab.length_squared(), 0.01), 0.0, 1.0)
+			if Vector2(px, pz).distance_to(Vector2(ra.x + rab.x * rt, ra.z + rab.y * rt)) < 11.5:
+				on_ramp = true
+				break
+		if on_ramp:
+			continue
+		var sc := rng.randf_range(0.78, 1.35)
+		var b := Basis(Vector3.UP, rng.randf_range(0, TAU)).scaled(Vector3(sc, sc, sc))
+		mm_tr.set_instance_transform(placed, Transform3D(b, Vector3(px, base_y + 4.1 * sc, pz)))
+		mm_cr.set_instance_transform(placed, Transform3D(b, Vector3(px, base_y + 8.1 * sc, pz)))
+		placed += 1
+
+	var it := MultiMeshInstance3D.new()
+	it.name = "InstancedPalmTrunks"
+	it.multimesh = mm_tr
+	it.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	it.visibility_range_end = 360.0
+	add_child(it)
+	var ic := MultiMeshInstance3D.new()
+	ic.name = "InstancedPalmCrowns"
+	ic.multimesh = mm_cr
+	ic.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	ic.visibility_range_end = 380.0
+	add_child(ic)
+	print("[StreetLife] Instanced %d palm trees along town avenues" % PALM_COUNT)
 
 func tick(dt: float, night_factor: float) -> void:
 	_time += dt

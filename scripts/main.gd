@@ -229,29 +229,39 @@ func setup_environment() -> void:
 	environment.ambient_light_source=Environment.AMBIENT_SOURCE_SKY
 	environment.ambient_light_energy=0.82
 	environment.reflected_light_source=Environment.REFLECTION_SOURCE_SKY
-	environment.tonemap_mode=Environment.TONE_MAPPER_ACES
-	environment.tonemap_exposure=1.0
+	# Prompt #10: Filmic tone mapping (AgX) + subtle cinematic color grading
+	environment.tonemap_mode=Environment.TONE_MAPPER_AGX
+	environment.tonemap_exposure=1.04
+	environment.tonemap_white=6.5
+	environment.adjustment_enabled=true
+	environment.adjustment_contrast=1.06
+	environment.adjustment_saturation=1.08
 	environment.fog_enabled=true
 	environment.fog_light_color=Color(0.58,0.68,0.78)
 	environment.fog_density=0.0013
-	# Prompt #10: Screen Space Reflections (lightweight steps for Intel Iris Xe FPS)
+	# Prompt #6: High-quality SSR (real-time reflections on wet asphalt; hardware RT not supported on Intel Iris Xe)
 	environment.ssr_enabled=true
-	environment.ssr_max_steps=24
-	environment.ssr_fade_in=0.15
-	environment.ssr_fade_out=1.8
-	# Prompt #12: Cinematic Bloom / Glow halo around headlights, neon signs & street lamps
+	environment.ssr_max_steps=40
+	environment.ssr_fade_in=0.12
+	environment.ssr_fade_out=1.6
+	environment.ssr_depth_tolerance=0.18
+	# Prompt #8: Emissive Bloom halo around neon signs, headlights & taillights
 	environment.glow_enabled=true
-	environment.glow_intensity=0.45
-	environment.glow_strength=0.92
-	environment.glow_bloom=0.12
-	environment.glow_hdr_threshold=1.08
+	environment.glow_intensity=0.56
+	environment.glow_strength=0.96
+	environment.glow_bloom=0.18
+	environment.glow_hdr_threshold=0.96
 	world_env.environment=environment
 	add_child(world_env)
+	# Prompt #5: Soft PCF-filtered shadows with smooth cascade blending
 	sun=DirectionalLight3D.new()
 	sun.shadow_enabled=true
 	sun.directional_shadow_mode=DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
-	sun.directional_shadow_max_distance=110.0
-	sun.shadow_bias=0.06
+	sun.directional_shadow_blend_splits=true
+	sun.directional_shadow_fade_start=0.78
+	sun.directional_shadow_max_distance=120.0
+	sun.shadow_bias=0.05
+	sun.shadow_blur=2.4
 	add_child(sun)
 	camera=Camera3D.new()
 	camera.fov=68.0
