@@ -6,6 +6,9 @@ const SurfaceType = preload("res://scripts/surface_type.gd")
 const CarEntryController = preload("res://scripts/car_entry.gd")
 const WaterSplashFX = preload("res://scripts/water_splash_fx.gd")
 const DecalPool = preload("res://scripts/decal_pool.gd")
+const BoidsFlock = preload("res://scripts/boids_flock.gd")
+const StreetLife = preload("res://scripts/street_life.gd")
+const LensRainShader = preload("res://shaders/lens_rain_refraction.gdshader")
 const FEATURE_SCRIPTS := [
 	preload("res://features/01_photoscanned_assets.gd"),
 	preload("res://features/02_clearcoat_flake.gd"),
@@ -54,6 +57,12 @@ var body_pitch := 0.0
 var body_roll := 0.0
 var susp_y := 0.0
 var susp_vel := 0.0
+var susp_corners: PackedFloat32Array = PackedFloat32Array([0.0, 0.0, 0.0, 0.0]) # FL, FR, RL, RR
+var susp_corner_vels: PackedFloat32Array = PackedFloat32Array([0.0, 0.0, 0.0, 0.0])
+var boids_flock: BoidsFlock
+var street_life: StreetLife
+var lens_rain_layer: CanvasLayer
+var lens_rain_mat: ShaderMaterial
 var car_visual_base_y := 0.0
 var current_gear := 1
 var current_rpm := 900.0
@@ -103,6 +112,7 @@ const CAR_PRESETS := [
 	{"name": "Apex Vision", "model": "res://assets/CarConcept.glb", "rot_y": PI, "scale": 1.22, "color": Color(0.86, 0.90, 0.95), "flake": Color(0.75, 0.88, 1.0), "top_spd": 64.0, "accel": 21.5, "grip": 7.8, "wing": false, "splitter": false},
 	{"name": "Spectral GT RS", "model": "res://assets/spectral_gt_rs_game_ready.glb", "rot_y": PI * 0.5, "scale": 1.08, "color": Color(0.78, 0.14, 0.16), "flake": Color(1.0, 0.42, 0.28), "top_spd": 72.0, "accel": 25.0, "grip": 7.4, "wing": false, "splitter": false},
 	{"name": "Mid-Engine Supercar", "model": "res://assets/supercar_mid_engine.glb", "rot_y": PI, "scale": 1.22, "color": Color(0.14, 0.36, 0.86), "flake": Color(0.58, 0.78, 1.0), "top_spd": 76.0, "accel": 26.5, "grip": 8.4, "wing": false, "splitter": false},
+	{"name": "Basic GT (Procedural)", "model": "__procedural__", "rot_y": 0.0, "scale": 1.0, "color": Color(0.18, 0.72, 0.56), "flake": Color(0.75, 1.0, 0.90), "top_spd": 60.0, "accel": 19.5, "grip": 7.6, "wing": false, "splitter": false},
 ]
 var active_car_model: Node3D
 var car_model_cache: Dictionary = {}
@@ -178,6 +188,13 @@ func _ready() -> void:
 	car_entry.setup(car_root, player_node)
 	car_entry.entry_completed.connect(_on_door_entry_completed)
 	car_entry.exit_completed.connect(_on_door_exit_completed)
+	boids_flock = BoidsFlock.new()
+	add_child(boids_flock)
+	street_life = StreetLife.new()
+	add_child(street_life)
+	if world != null and world.road_graph != null:
+		street_life.populate(world.road_graph)
+	setup_lens_rain_refraction()
 	setup_fx()
 	setup_rain()
 	setup_hud()
@@ -217,6 +234,17 @@ func setup_environment() -> void:
 	environment.fog_enabled=true
 	environment.fog_light_color=Color(0.58,0.68,0.78)
 	environment.fog_density=0.0013
+	# Prompt #10: Screen Space Reflections (lightweight steps for Intel Iris Xe FPS)
+	environment.ssr_enabled=true
+	environment.ssr_max_steps=24
+	environment.ssr_fade_in=0.15
+	environment.ssr_fade_out=1.8
+	# Prompt #12: Cinematic Bloom / Glow halo around headlights, neon signs & street lamps
+	environment.glow_enabled=true
+	environment.glow_intensity=0.45
+	environment.glow_strength=0.92
+	environment.glow_bloom=0.12
+	environment.glow_hdr_threshold=1.08
 	world_env.environment=environment
 	add_child(world_env)
 	sun=DirectionalLight3D.new()
@@ -1180,6 +1208,26 @@ func apply_car_preset(idx: int) -> void:
 		if is_instance_valid(active_car_model):
 			active_car_model.queue_free()
 			active_car_model = null
+		if model_path == "__procedural__":
+			var p_root := Node3D.new()
+			p_root.name = "BasicProceduralGT"
+			var mi := MeshInstance3D.new()
+			var pm := StreetLife.create_basic_car_mesh(preset["color"] as Color)
+			var pmat := StandardMaterial3D.new()
+			pmat.vertex_color_use_as_albedo = true
+			pmat.metallic = 0.78
+			pmat.roughness = 0.22
+			pmat.clearcoat_enabled = true
+			pmat.clearcoat = 0.90
+			pmat.clearcoat_roughness = 0.08
+			pm.surface_set_material(0, pmat)
+			mi.mesh = pm
+			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+			p_root.add_child(mi)
+			car_visual.add_child(p_root)
+			active_car_model = p_root
+			wheel_nodes.clear()
+			return
 		var packed: PackedScene = car_model_cache.get(model_path, null) as PackedScene
 		if packed == null and ResourceLoader.exists(model_path):
 			packed = load(model_path) as PackedScene
@@ -1613,6 +1661,19 @@ func _exit_tree() -> void:
 			mod.dispose()
 	modules.clear()
 
+func setup_lens_rain_refraction() -> void:
+	lens_rain_layer = CanvasLayer.new()
+	lens_rain_layer.name = "LensRainRefractionLayer"
+	lens_rain_layer.layer = 4
+	lens_rain_mat = ShaderMaterial.new()
+	lens_rain_mat.shader = LensRainShader
+	var rect := ColorRect.new()
+	rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	rect.material = lens_rain_mat
+	lens_rain_layer.add_child(rect)
+	add_child(lens_rain_layer)
+
 func _physics_process(dt:float) -> void:
 	if world==null or world.road.is_empty(): return
 	if not paused:
@@ -1621,6 +1682,17 @@ func _physics_process(dt:float) -> void:
 			world.tick_ripples(dt)
 		if splash_fx != null:
 			splash_fx.tick(dt, _compute_sun_amount())
+		if boids_flock != null:
+			boids_flock.tick(dt, car_pos)
+		if street_life != null:
+			var dl_sl := _compute_sun_amount()
+			var nf_sl := 0.0 if light_mode == 2 else (1.0 if light_mode == 1 else smoothstep(0.32, 0.06, dl_sl))
+			street_life.tick(dt, nf_sl)
+		if lens_rain_mat != null:
+			lens_rain_mat.set_shader_parameter("rain_amount", clampf(weather * 0.85, 0.0, 0.85))
+			lens_rain_mat.set_shader_parameter("speed_norm", clampf(absf(speed) / 38.0, 0.0, 1.0))
+			if lens_rain_layer != null:
+				lens_rain_layer.visible = weather > 0.06
 		if car_entry != null and car_entry.is_busy():
 			_entry_cam_state = car_entry.tick(dt)
 			if bool(_entry_cam_state.get("active", false)):
@@ -1915,18 +1987,31 @@ func _physics_process(dt:float) -> void:
 			var ratio := clampf((kmh - g_low * 0.72) / maxf(g_high - g_low * 0.72, 1.0), 0.0, 1.0)
 			current_rpm = lerpf(current_rpm, lerpf(1200.0 if kmh < 2.0 else 2800.0, 7400.0, ratio), minf(1.0, dt * 10.0))
 
-		# Real weight transfer (squat / dive / body roll) & FastNoiseLite suspension bump
+		# Independent 4-corner spring-damper suspension (FL, FR, RL, RR) working on ALL vehicles!
+		var corner_offsets := [Vector3(-0.95, 0.0, -1.35), Vector3(0.95, 0.0, -1.35), Vector3(-0.95, 0.0, 1.35), Vector3(0.95, 0.0, 1.35)]
+		var spd_bump_scale := surface_bump_mult * clampf(abs_fwd / 14.0, 0.0, 1.35)
+		for ci in range(4):
+			var c_world: Vector3 = car_pos + car_root.global_transform.basis * corner_offsets[ci]
+			var target_c: float = world.sample_road_bump(c_world.x, c_world.z) * spd_bump_scale * 2.1
+			var spring_f := (target_c - susp_corners[ci]) * 110.0
+			susp_corner_vels[ci] += spring_f * dt
+			susp_corner_vels[ci] *= exp(-11.5 * dt)
+			susp_corners[ci] = clampf(susp_corners[ci] + susp_corner_vels[ci] * dt, -0.055, 0.075)
+		var front_avg := (susp_corners[0] + susp_corners[1]) * 0.5
+		var rear_avg := (susp_corners[2] + susp_corners[3]) * 0.5
+		var left_avg := (susp_corners[0] + susp_corners[2]) * 0.5
+		var right_avg := (susp_corners[1] + susp_corners[3]) * 0.5
+		susp_y = (front_avg + rear_avg) * 0.5
+		var susp_pitch := clampf((front_avg - rear_avg) * 0.52, -0.05, 0.05)
+		var susp_roll := clampf((left_avg - right_avg) * 0.62, -0.06, 0.06)
+
+		# Real weight transfer (squat / dive / body roll) layered with 4-corner suspension
 		var long_acc := clampf((fwd_speed - prev_fwd) / maxf(dt, 0.001), -28.0, 28.0)
 		var lat_acc := clampf(car_yaw_rate * fwd_speed + (lat_speed - prev_lat) / maxf(dt, 0.001) * 0.25, -24.0, 24.0)
-		var target_pitch := clampf(long_acc * 0.0022, -0.048, 0.042) # nose up accel, dive brake
-		var target_roll := clampf(lat_acc * 0.0038, -0.068, 0.068)
-		body_pitch = lerpf(body_pitch, target_pitch, minf(1.0, dt * 7.5))
-		body_roll = lerpf(body_roll, target_roll, minf(1.0, dt * 8.5))
-		var road_bump: float = world.sample_road_bump(car_pos.x, car_pos.z) * surface_bump_mult * clampf(abs_fwd / 18.0, 0.0, 1.0)
-		susp_vel += (road_bump - susp_y) * 95.0 * dt
-		susp_vel *= exp(-10.0 * dt)
-		# Clamp negative travel tightly so tires never dip below the asphalt surface
-		susp_y = clampf(susp_y + susp_vel * dt, -0.006, 0.032)
+		var target_pitch := clampf(long_acc * 0.0022, -0.048, 0.042) + susp_pitch
+		var target_roll := clampf(lat_acc * 0.0038, -0.068, 0.068) + susp_roll
+		body_pitch = lerpf(body_pitch, target_pitch, minf(1.0, dt * 8.5))
+		body_roll = lerpf(body_roll, target_roll, minf(1.0, dt * 9.5))
 
 		wheel_spin_angle = wrapf(wheel_spin_angle - (fwd_speed / 0.36) * dt, -TAU, TAU)
 
