@@ -53,6 +53,10 @@ var car_vel := Vector3.ZERO
 var car_yaw_rate := 0.0
 var wheel_spin_angle := 0.0
 var wheel_nodes: Array[Node3D] = []
+var steer_knuckle_nodes: Array[Node3D] = []
+var steering_wheel_node: Node3D
+var steering_wheel_rest_rot: Vector3 = Vector3.ZERO
+var _wheel_spin_axis: Vector3 = Vector3.RIGHT
 var body_pitch := 0.0
 var body_roll := 0.0
 var susp_y := 0.0
@@ -206,11 +210,14 @@ func _ready() -> void:
 	update_environment()
 	setup_features()
 	car_visual_base_y = car_visual.position.y
-	# Scale default initial CarConcept.glb to match real-life road proportions
+	# Scale default initial CarConcept.glb to match real-life road proportions & bind real door/steering
 	if car_visual.get_child_count() > 0:
 		active_car_model = car_visual.get_child(0) as Node3D
 		active_car_model.scale = Vector3.ONE * float(CAR_PRESETS[0]["scale"])
 		car_model_cache["res://assets/CarConcept.glb"] = preload("res://assets/CarConcept.glb")
+		_bind_car_animated_parts(active_car_model, 0)
+		if car_entry != null:
+			car_entry.bind_car_model(active_car_model, 0)
 	if "--playtest" in OS.get_cmdline_user_args():
 		call_deferred("_run_playtest")
 
@@ -1266,12 +1273,9 @@ func apply_car_preset(idx: int) -> void:
 				inst.position.y = -min_y - 0.04
 			car_visual.add_child(inst)
 			active_car_model = inst
-			# Rebind wheel nodes for spin/steer when present (CarConcept.glb)
-			wheel_nodes.clear()
-			for wn in ["WheelFrontL", "WheelFrontR", "WheelRearL", "WheelRearR"]:
-				var wn_node := inst.find_child(wn, true, false) as Node3D
-				if wn_node != null:
-					wheel_nodes.append(wn_node)
+			_bind_car_animated_parts(inst, current_car_idx)
+			if car_entry != null:
+				car_entry.bind_car_model(inst, current_car_idx)
 	car_visual_base_y = 0.0
 	if is_instance_valid(car_wing_mesh):
 		car_wing_mesh.visible = bool(preset["wing"])
@@ -1672,17 +1676,11 @@ func _exit_tree() -> void:
 	modules.clear()
 
 func setup_lens_rain_refraction() -> void:
-	lens_rain_layer = CanvasLayer.new()
-	lens_rain_layer.name = "LensRainRefractionLayer"
-	lens_rain_layer.layer = 4
-	lens_rain_mat = ShaderMaterial.new()
-	lens_rain_mat.shader = LensRainShader
-	var rect := ColorRect.new()
-	rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	rect.material = lens_rain_mat
-	lens_rain_layer.add_child(rect)
-	add_child(lens_rain_layer)
+	# Removed upward-scrolling camera-lens rain droplets per user feedback.
+	if lens_rain_layer != null and is_instance_valid(lens_rain_layer):
+		lens_rain_layer.queue_free()
+		lens_rain_layer = null
+	lens_rain_mat = null
 
 func _physics_process(dt:float) -> void:
 	if world==null or world.road.is_empty(): return
@@ -2047,6 +2045,34 @@ func _physics_process(dt:float) -> void:
 		update_environment()
 	update_features(dt)
 
+func _bind_car_animated_parts(inst: Node3D, preset_idx: int) -> void:
+	wheel_nodes.clear()
+	steer_knuckle_nodes.clear()
+	steering_wheel_node = null
+	_wheel_spin_axis = Vector3.RIGHT
+	if inst == null or not is_instance_valid(inst):
+		return
+	match preset_idx:
+		0: # CarConcept.glb (Apex Vision)
+			for wn in ["WheelFrontL", "WheelFrontR", "WheelRearL", "WheelRearR"]:
+				var w := inst.find_child(wn, true, false) as Node3D
+				if w != null: wheel_nodes.append(w)
+			steering_wheel_node = inst.find_child("InteriorSteeringCylinder", true, false) as Node3D
+		1: # spectral_gt_rs_game_ready.glb (front +X, wheels around Z)
+			_wheel_spin_axis = Vector3.BACK
+			steering_wheel_node = inst.find_child("STEERING_INPUT_CTRL", true, false) as Node3D
+		2: # supercar_mid_engine.glb (steer knuckles + wheel hubs + steering wheel!)
+			for sn in ["steer_FL", "steer_FR"]:
+				var s_node := inst.find_child(sn, true, false) as Node3D
+				if s_node != null: steer_knuckle_nodes.append(s_node)
+			for wn in ["wheel_FL", "wheel_FR", "wheel_RL", "wheel_RR"]:
+				var w := inst.find_child(wn, true, false) as Node3D
+				if w != null: wheel_nodes.append(w)
+			steering_wheel_node = inst.find_child("steering_wheel", true, false) as Node3D
+	if steering_wheel_node != null:
+		steering_wheel_rest_rot = steering_wheel_node.rotation
+	print("[CarAnim] Preset %d -> wheels=%d knuckles=%d steering_wheel=%s" % [preset_idx, wheel_nodes.size(), steer_knuckle_nodes.size(), str(steering_wheel_node != null)])
+
 func update_car(_dt:float) -> void:
 	if world == null or world.road.is_empty():
 		return
@@ -2061,13 +2087,23 @@ func update_car(_dt:float) -> void:
 	var tilt_bias: float = ((100.0 - float(part_health["left"])) - (100.0 - float(part_health["right"]))) * 0.00055
 	car_visual.position.y = car_visual_base_y + susp_y
 	car_visual.rotation = Vector3(body_pitch, 0.0, body_roll + tilt_bias)
+	# Dedicated front steer knuckles (supercar_mid_engine.glb)
+	for sk in steer_knuckle_nodes:
+		if is_instance_valid(sk):
+			sk.rotation.y = -steering * 0.42
 	for i in range(wheel_nodes.size()):
 		var w := wheel_nodes[i]
 		if not is_instance_valid(w):
 			continue
-		var is_front := i < 2
-		var steer_y: float = -steering * 0.42 if is_front else 0.0
-		w.rotation = Vector3(wheel_spin_angle, steer_y, 0.0)
+		if steer_knuckle_nodes.is_empty():
+			var is_front := i < 2
+			var steer_y: float = -steering * 0.42 if is_front else 0.0
+			w.rotation = Vector3(wheel_spin_angle if _wheel_spin_axis == Vector3.RIGHT else 0.0, steer_y, wheel_spin_angle if _wheel_spin_axis == Vector3.BACK else 0.0)
+		else:
+			w.rotation.x = wheel_spin_angle
+	# Real steering wheel rotation synced to player steering input!
+	if steering_wheel_node != null and is_instance_valid(steering_wheel_node):
+		steering_wheel_node.rotation = steering_wheel_rest_rot + Vector3(0.0, 0.0, steering * 1.45)
 
 func update_camera(dt:float) -> void:
 	if world == null or world.road.is_empty():
@@ -2457,6 +2493,8 @@ func _run_playtest() -> void:
 	update_camera(1.0)
 	await _wait_frames(6)
 	if car_entry != null:
+		if is_instance_valid(seated_driver):
+			seated_driver.visible = false
 		car_entry.start_exit(car_pos, car_yaw)
 		await _wait_frames(6)
 		print("[IntegrationTest] DoorExit phase=%s | busy=%s | cam_blend=%.2f" % [car_entry.get_phase_label(), str(car_entry.is_busy()), car_entry.camera_blend_weight])

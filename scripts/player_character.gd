@@ -13,8 +13,17 @@ const STAMINA_REGEN_IDLE := 18.0
 const STAMINA_REGEN_WALK := 9.0
 const STAMINA_JUMP_COST := 12.0
 
+const RGBMoCapReceiverScript = preload("res://addons/rgbmocap_godot/rgbmocap_receiver.gd")
+
 var model_root: Node3D
 var anim_player: AnimationPlayer
+var rgbmocap_receiver: Node
+var _skeleton: Skeleton3D
+var _bones: Dictionary = {}
+var _external_pose: String = "none"
+var _external_pose_weight: float = 0.0
+var _pose_blend_air: float = 0.0
+var _pose_blend_ext: float = 0.0
 var col_shape: CollisionShape3D
 var body_mats: Array[StandardMaterial3D] = []
 var base_albedos: Array[Color] = []
@@ -71,6 +80,16 @@ func _ready() -> void:
 					if anim != null:
 						anim.loop_mode = Animation.LOOP_LINEAR
 			_play_anim("Idle", 0.1)
+		# Attach toyxyz_RGBMocap live receiver (listens passively on 127.0.0.1:49168)
+		rgbmocap_receiver = RGBMoCapReceiverScript.new()
+		rgbmocap_receiver.auto_start_server = true
+		add_child(rgbmocap_receiver)
+		for sk in model_root.find_children("*", "Skeleton3D", true, false):
+			_skeleton = sk as Skeleton3D
+			var mapped: int = int(rgbmocap_receiver.bind_skeleton(_skeleton))
+			_cache_procedural_bones(_skeleton)
+			print("[PlayerCharacter] RGBMoCap bound %d Mixamo joints on %s" % [mapped, sk.name])
+			break
 		# Enable crisp real-time shadows on every mesh & clone materials for rain wetting / dirt tint
 		body_mats.clear()
 		base_albedos.clear()
@@ -183,6 +202,71 @@ func _setup_foot_fx() -> void:
 	dd_mesh.material = dd_mat
 	dirt_dust.draw_pass_1 = dd_mesh
 	add_child(dirt_dust)
+
+func _cache_procedural_bones(sk: Skeleton3D) -> void:
+	_bones.clear()
+	if sk == null:
+		return
+	for short_name in ["Spine", "Spine1", "Head", "LeftArm", "LeftForeArm", "RightArm", "RightForeArm", "LeftUpLeg", "LeftLeg", "RightUpLeg", "RightLeg"]:
+		var idx := sk.find_bone("mixamorig_" + short_name)
+		if idx < 0:
+			idx = sk.find_bone("mixamorig:" + short_name)
+		if idx < 0:
+			idx = sk.find_bone(short_name)
+		if idx >= 0:
+			_bones[short_name] = idx
+
+func set_external_pose(pose_name: String, weight: float) -> void:
+	_external_pose = pose_name
+	_external_pose_weight = clampf(weight, 0.0, 1.0)
+
+func _add_bone_euler(short_name: String, euler: Vector3, weight: float) -> void:
+	if _skeleton == null or weight <= 0.005 or not _bones.has(short_name):
+		return
+	var bi: int = int(_bones[short_name])
+	var cur_q := _skeleton.get_bone_pose_rotation(bi)
+	var add_q := Quaternion.from_euler(euler * weight)
+	_skeleton.set_bone_pose_rotation(bi, (cur_q * add_q).normalized())
+
+func _process(dt: float) -> void:
+	if _skeleton == null or not visible:
+		return
+	# Smooth procedural Mixamo bone layering on top of Idle/Walk/Run (Jump, Crouch, Door Reach/Climb)
+	var target_air := 1.0 if (is_active and absf(velocity.y) > 0.6) else 0.0
+	_pose_blend_air = lerpf(_pose_blend_air, target_air, minf(1.0, dt * 10.0))
+	_pose_blend_ext = lerpf(_pose_blend_ext, _external_pose_weight if _external_pose != "none" else 0.0, minf(1.0, dt * 10.0))
+
+	if _pose_blend_air > 0.01:
+		_add_bone_euler("LeftUpLeg", Vector3(-0.42, 0.0, 0.0), _pose_blend_air)
+		_add_bone_euler("LeftLeg", Vector3(0.55, 0.0, 0.0), _pose_blend_air)
+		_add_bone_euler("RightUpLeg", Vector3(-0.22, 0.0, 0.0), _pose_blend_air)
+		_add_bone_euler("RightLeg", Vector3(0.32, 0.0, 0.0), _pose_blend_air)
+		_add_bone_euler("LeftArm", Vector3(-0.25, 0.0, -0.35), _pose_blend_air)
+		_add_bone_euler("RightArm", Vector3(-0.25, 0.0, 0.35), _pose_blend_air)
+
+	if crouch_blend > 0.01:
+		_add_bone_euler("Spine", Vector3(0.32, 0.0, 0.0), crouch_blend)
+		_add_bone_euler("Spine1", Vector3(0.22, 0.0, 0.0), crouch_blend)
+		_add_bone_euler("Head", Vector3(-0.28, 0.0, 0.0), crouch_blend)
+		_add_bone_euler("LeftUpLeg", Vector3(-0.55, 0.0, 0.0), crouch_blend)
+		_add_bone_euler("LeftLeg", Vector3(0.75, 0.0, 0.0), crouch_blend)
+		_add_bone_euler("RightUpLeg", Vector3(-0.55, 0.0, 0.0), crouch_blend)
+		_add_bone_euler("RightLeg", Vector3(0.75, 0.0, 0.0), crouch_blend)
+
+	if _pose_blend_ext > 0.01:
+		match _external_pose:
+			"entry_open":
+				_add_bone_euler("LeftArm", Vector3(-0.92, -0.25, -0.18), _pose_blend_ext)
+				_add_bone_euler("LeftForeArm", Vector3(-0.35, 0.0, 0.0), _pose_blend_ext)
+				_add_bone_euler("Spine", Vector3(0.18, -0.14, 0.0), _pose_blend_ext)
+			"entry_climb", "exit_climb":
+				_add_bone_euler("Spine", Vector3(0.42, 0.0, 0.0), _pose_blend_ext)
+				_add_bone_euler("Spine1", Vector3(0.26, 0.0, 0.0), _pose_blend_ext)
+				_add_bone_euler("Head", Vector3(-0.24, 0.0, 0.0), _pose_blend_ext)
+				_add_bone_euler("LeftUpLeg", Vector3(-0.78, 0.0, 0.0), _pose_blend_ext)
+				_add_bone_euler("LeftLeg", Vector3(0.92, 0.0, 0.0), _pose_blend_ext)
+				_add_bone_euler("LeftArm", Vector3(-0.68, 0.0, -0.15), _pose_blend_ext)
+				_add_bone_euler("RightArm", Vector3(-0.58, 0.0, 0.15), _pose_blend_ext)
 
 func _play_anim(anim_name: String, blend_t: float = 0.18) -> void:
 	if anim_player == null or current_anim == anim_name:

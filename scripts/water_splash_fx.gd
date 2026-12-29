@@ -75,16 +75,16 @@ func _ready() -> void:
 	_car_audio.name = "CarSplashAudio"
 	if ResourceLoader.exists(CAR_SPLASH_SFX):
 		_car_audio.stream = load(CAR_SPLASH_SFX) as AudioStream
-	_car_audio.max_distance = 32.0
-	_car_audio.volume_db = -16.0
+	_car_audio.max_distance = 22.0
+	_car_audio.volume_db = -32.0
 	add_child(_car_audio)
 
 	_foot_audio = AudioStreamPlayer3D.new()
 	_foot_audio.name = "FootSplashAudio"
 	if ResourceLoader.exists(FOOT_SPLASH_SFX):
 		_foot_audio.stream = load(FOOT_SPLASH_SFX) as AudioStream
-	_foot_audio.max_distance = 18.0
-	_foot_audio.volume_db = -18.0
+	_foot_audio.max_distance = 14.0
+	_foot_audio.volume_db = -34.0
 	add_child(_foot_audio)
 
 func emit_splash(world_pos: Vector3, dir_hint: Vector3, intensity: float, is_wake: bool = false, count: int = 5) -> void:
@@ -123,9 +123,9 @@ func emit_car_splash(world_pos: Vector3, dir_hint: Vector3, intensity: float, is
 	if _car_cooldown <= 0.0 and _car_audio != null and _car_audio.stream != null and is_inside_tree():
 		_car_audio.global_position = world_pos
 		_car_audio.pitch_scale = randf_range(0.88, 1.10)
-		_car_audio.volume_db = lerpf(-22.0, -13.5, clampf(intensity, 0.0, 1.0))
+		_car_audio.volume_db = lerpf(-34.0, -28.0, clampf(intensity, 0.0, 1.0))
 		_car_audio.play()
-		_car_cooldown = 0.48 if is_wake else 0.56
+		_car_cooldown = 0.52 if is_wake else 0.62
 
 ## Small crisp footstep puddle splash
 func emit_foot_splash(world_pos: Vector3, dir_hint: Vector3, intensity: float = 0.65) -> void:
@@ -148,9 +148,9 @@ func emit_foot_splash(world_pos: Vector3, dir_hint: Vector3, intensity: float = 
 	if _foot_cooldown <= 0.0 and _foot_audio != null and _foot_audio.stream != null and is_inside_tree():
 		_foot_audio.global_position = world_pos
 		_foot_audio.pitch_scale = randf_range(0.95, 1.18)
-		_foot_audio.volume_db = lerpf(-24.0, -15.5, clampf(intensity, 0.0, 1.0))
+		_foot_audio.volume_db = lerpf(-36.0, -30.0, clampf(intensity, 0.0, 1.0))
 		_foot_audio.play()
-		_foot_cooldown = 0.34
+		_foot_cooldown = 0.38
 
 func tick(dt: float, daylight: float) -> void:
 	_car_cooldown = maxf(0.0, _car_cooldown - dt)

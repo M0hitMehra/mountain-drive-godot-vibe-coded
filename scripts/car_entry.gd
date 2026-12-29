@@ -1,10 +1,9 @@
 class_name CarEntryController
 extends Node
-## Explicit door phase state machine for driver vehicle entry & exit.
+## Explicit door phase state machine driving the REAL authored door hinge nodes
+## inside every GLB car (NO fake placeholder door box!).
 ## Entry: walk -> align -> open -> step -> turn -> climb -> close -> done
 ## Exit:  open -> climb -> away -> close -> done
-## Rotates an independent driver door hinge node via Tween, plays latch/slam SFX,
-## and coordinates camera framing beside the door until climb is halfway through.
 
 signal entry_completed
 signal exit_completed
@@ -17,11 +16,11 @@ var mode: int = Mode.IDLE
 var phase: int = Phase.NONE
 var phase_timer: float = 0.0
 var phase_duration: float = 0.0
-var door_angle: float = 0.0
-var target_door_angle: float = 0.0
-var camera_blend_weight: float = 0.0 # 1.0 = beside door framing, 0.0 = normal chase/on-foot
+var camera_blend_weight: float = 0.0
 
-var _door_hinge: Node3D
+var _real_door_node: Node3D
+var _real_door_rest_rot: Vector3 = Vector3.ZERO
+var _door_open_delta: Vector3 = Vector3(0.0, 1.02, 0.0)
 var _door_tween: Tween
 var _latch_player: AudioStreamPlayer
 var _slam_player: AudioStreamPlayer
@@ -34,52 +33,55 @@ var _seat_pos: Vector3 = Vector3.ZERO
 var _car_yaw: float = 0.0
 var _sfx_enabled: bool = true
 
-const DOOR_OPEN_RAD := 1.06 # ~61 degrees outward swing
-
 func setup(car_root: Node3D, player_node: Node3D) -> void:
 	_car_root = car_root
 	_player_node = player_node
-	_ensure_door_hinge()
+	# Remove any old fake placeholder hinge panel if present
+	if _car_root != null:
+		var old_h := _car_root.get_node_or_null("DriverDoorHinge")
+		if old_h != null:
+			old_h.queue_free()
 	_setup_door_sfx()
 
-func _ensure_door_hinge() -> void:
-	if _car_root == null:
-		return
-	var existing := _car_root.get_node_or_null("DriverDoorHinge") as Node3D
-	if existing != null:
-		_door_hinge = existing
-		return
-	_door_hinge = Node3D.new()
-	_door_hinge.name = "DriverDoorHinge"
-	# Driver side A-pillar hinge pivot (left side in -Z forward car space)
-	_door_hinge.position = Vector3(-0.98, 0.56, -0.78)
-	_car_root.add_child(_door_hinge)
-
-	# Visual articulated door panel mounted on the hinge pivot (moves cleanly on open/close)
-	var panel := MeshInstance3D.new()
-	panel.name = "HingeDoorPanel"
-	var bm := BoxMesh.new()
-	bm.size = Vector3(0.10, 0.62, 1.18)
-	var mat := StandardMaterial3D.new()
-	mat.albedo_color = Color(0.16, 0.19, 0.24)
-	mat.metallic = 0.72
-	mat.roughness = 0.28
-	bm.material = mat
-	panel.mesh = bm
-	panel.position = Vector3(0.0, 0.0, 0.59)
-	panel.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
-	panel.visible = false # shown when door swings open so it never z-fights sealed GLB body
-	_door_hinge.add_child(panel)
+## Binds the REAL authored driver door hinge node from the active GLB car model.
+func bind_car_model(model: Node3D, preset_idx: int) -> String:
+	# Restore previously bound door cleanly before switching cars
+	if is_instance_valid(_real_door_node):
+		_real_door_node.rotation = _real_door_rest_rot
+	_real_door_node = null
+	if model == null or not is_instance_valid(model):
+		return ""
+	var candidates: Array[String] = []
+	match preset_idx:
+		0: # CarConcept.glb (Apex Vision) — BodyDoorLColor1 holds all 14 left door parts!
+			candidates = ["BodyDoorLColor1", "BodyDoorRColor1"]
+			_door_open_delta = Vector3(0.0, 0.96, 0.0)
+		1: # spectral_gt_rs_game_ready.glb — DOOR_L_CTRL scissor/dihedral lift!
+			candidates = ["DOOR_L_CTRL", "DOOR_R_CTRL"]
+			_door_open_delta = Vector3(0.18, 0.42, -0.88)
+		2: # supercar_mid_engine.glb — door_L holds skin + glass + mirror!
+			candidates = ["door_L", "door_R"]
+			_door_open_delta = Vector3(0.68, -0.22, -0.10) # upward scissor swing!
+		_:
+			return ""
+	for cname in candidates:
+		var found := model.find_child(cname, true, false) as Node3D
+		if found != null:
+			_real_door_node = found
+			_real_door_rest_rot = found.rotation
+			print("[CarEntry] Bound REAL driver door node: %s (preset %d)" % [cname, preset_idx])
+			return cname
+	return ""
 
 func _setup_door_sfx() -> void:
 	_latch_player = AudioStreamPlayer.new()
 	_latch_player.stream = _synth_door_sound(false)
-	_latch_player.volume_db = -4.0
+	_latch_player.volume_db = -6.0
 	add_child(_latch_player)
 
 	_slam_player = AudioStreamPlayer.new()
 	_slam_player.stream = _synth_door_sound(true)
-	_slam_player.volume_db = -2.0
+	_slam_player.volume_db = -4.0
 	add_child(_slam_player)
 
 func _synth_door_sound(is_slam: bool) -> AudioStreamWAV:
@@ -91,13 +93,8 @@ func _synth_door_sound(is_slam: bool) -> AudioStreamWAV:
 	for i in range(samples):
 		var t := float(i) / float(sr)
 		var env := exp(-t * (18.0 if is_slam else 28.0))
-		var sig := 0.0
-		if is_slam:
-			sig = sin(t * TAU * (78.0 - t * 90.0)) * 0.75 + (randf() * 2.0 - 1.0) * exp(-t * 36.0) * 0.55
-		else:
-			sig = sin(t * TAU * 620.0) * exp(-t * 55.0) * 0.45 + sin(t * TAU * 240.0) * 0.35
-		var v := clampi(int(sig * env * 28000.0), -32767, 32767)
-		data.encode_s16(i * 2, v)
+		var sig := (sin(t * TAU * (78.0 - t * 90.0)) * 0.75 + (randf() * 2.0 - 1.0) * exp(-t * 36.0) * 0.55) if is_slam else (sin(t * TAU * 620.0) * exp(-t * 55.0) * 0.45 + sin(t * TAU * 240.0) * 0.35)
+		data.encode_s16(i * 2, clampi(int(sig * env * 26000.0), -32767, 32767))
 	var wav := AudioStreamWAV.new()
 	wav.format = AudioStreamWAV.FORMAT_16_BITS
 	wav.mix_rate = sr
@@ -128,10 +125,10 @@ func start_entry(car_pos: Vector3, car_yaw: float, player_pos: Vector3, player_y
 	_start_yaw = player_yaw
 	var left_dir := -_car_root.global_transform.basis.x
 	var fwd_dir := -_car_root.global_transform.basis.z
-	_door_pos = car_pos + left_dir * 1.65 + fwd_dir * 0.08
+	_door_pos = car_pos + left_dir * 1.72 + fwd_dir * 0.08
 	_door_pos.y = car_pos.y
-	_seat_pos = car_pos + left_dir * 0.42 + fwd_dir * 0.12
-	_seat_pos.y = car_pos.y + 0.18
+	_seat_pos = car_pos + left_dir * 1.15 + fwd_dir * 0.14
+	_seat_pos.y = car_pos.y + 0.08
 	_enter_phase(Phase.WALK, 0.28)
 
 func start_exit(car_pos: Vector3, car_yaw: float) -> void:
@@ -141,10 +138,9 @@ func start_exit(car_pos: Vector3, car_yaw: float) -> void:
 	_car_yaw = car_yaw
 	var left_dir := -_car_root.global_transform.basis.x
 	var fwd_dir := -_car_root.global_transform.basis.z
-	# Start just outside the door threshold so the character never clips through the closed fender!
-	_seat_pos = car_pos + left_dir * 1.18 + fwd_dir * 0.14
-	_seat_pos.y = car_pos.y + 0.08
-	_door_pos = car_pos + left_dir * 1.98 + fwd_dir * 0.08
+	_seat_pos = car_pos + left_dir * 1.24 + fwd_dir * 0.12
+	_seat_pos.y = car_pos.y + 0.06
+	_door_pos = car_pos + left_dir * 2.02 + fwd_dir * 0.08
 	_door_pos.y = car_pos.y
 	if _player_node.get("model_root") != null:
 		var mr := _player_node.get("model_root") as Node3D
@@ -154,14 +150,19 @@ func start_exit(car_pos: Vector3, car_yaw: float) -> void:
 	_player_node.visible = true
 	_player_node.global_position = _seat_pos
 	_player_node.rotation.y = car_yaw + PI * 0.5
-	_enter_phase(Phase.OPEN, 0.28)
-	_tween_door(DOOR_OPEN_RAD, 0.26)
+	_enter_phase(Phase.OPEN, 0.34)
+	_tween_door(true, 0.32)
 
 func cancel() -> void:
 	mode = Mode.IDLE
 	phase = Phase.NONE
 	camera_blend_weight = 0.0
-	_tween_door(0.0, 0.18)
+	_set_player_pose("none", 0.0)
+	_tween_door(false, 0.20)
+
+func _set_player_pose(pose_name: String, weight: float) -> void:
+	if _player_node != null and _player_node.has_method("set_external_pose"):
+		_player_node.set_external_pose(pose_name, weight)
 
 func _enter_phase(new_phase: int, dur: float) -> void:
 	phase = new_phase
@@ -174,24 +175,16 @@ func _enter_phase(new_phase: int, dur: float) -> void:
 		elif new_phase == Phase.CLOSE and _slam_player != null:
 			_slam_player.play()
 
-func _tween_door(angle_rad: float, dur: float) -> void:
-	if _door_hinge == null:
+func _tween_door(open_it: bool, dur: float) -> void:
+	if _real_door_node == null or not is_instance_valid(_real_door_node):
 		return
-	var panel := _door_hinge.get_node_or_null("HingeDoorPanel") as MeshInstance3D
-	if panel != null and angle_rad > 0.05:
-		panel.visible = true
 	if _door_tween != null and _door_tween.is_valid():
 		_door_tween.kill()
-	target_door_angle = angle_rad
+	var target_rot: Vector3 = (_real_door_rest_rot + _door_open_delta) if open_it else _real_door_rest_rot
 	_door_tween = create_tween()
 	_door_tween.set_trans(Tween.TRANS_CUBIC)
-	_door_tween.set_ease(Tween.EASE_OUT if angle_rad > 0.05 else Tween.EASE_IN)
-	_door_tween.tween_property(_door_hinge, "rotation:y", angle_rad, dur)
-	if angle_rad <= 0.01 and panel != null:
-		_door_tween.tween_callback(func():
-			if is_instance_valid(panel):
-				panel.visible = false
-		)
+	_door_tween.set_ease(Tween.EASE_OUT if open_it else Tween.EASE_IN)
+	_door_tween.tween_property(_real_door_node, "rotation", target_rot, dur)
 
 func tick(dt: float) -> Dictionary:
 	if mode == Mode.IDLE or _car_root == null or _player_node == null:
@@ -203,52 +196,57 @@ func tick(dt: float) -> Dictionary:
 	var s := t * t * (3.0 - 2.0 * t)
 	var left_dir := -_car_root.global_transform.basis.x
 	var fwd_dir := -_car_root.global_transform.basis.z
-	var cam_side_pos := _car_root.global_position + left_dir * 4.4 - fwd_dir * 1.35 + Vector3.UP * 1.55
-	var cam_look_pos := _car_root.global_position + left_dir * 0.75 + Vector3.UP * 0.92
+	var cam_side_pos := _car_root.global_position + left_dir * 4.6 - fwd_dir * 1.45 + Vector3.UP * 1.62
+	var cam_look_pos := _car_root.global_position + left_dir * 0.85 + Vector3.UP * 0.92
 
 	if mode == Mode.ENTERING:
 		match phase:
 			Phase.WALK:
 				_player_node.global_position = _start_pos.lerp(_door_pos + left_dir * 0.45, s)
 				_player_node.rotation.y = lerp_angle(_start_yaw, _car_yaw - PI * 0.5, s)
+				_set_player_pose("none", 0.0)
 				camera_blend_weight = lerpf(camera_blend_weight, 0.85, minf(1.0, dt * 6.0))
 				if t >= 1.0:
 					_enter_phase(Phase.ALIGN, 0.16)
 			Phase.ALIGN:
 				_player_node.global_position = _player_node.global_position.lerp(_door_pos, s)
 				_player_node.rotation.y = lerp_angle(_player_node.rotation.y, _car_yaw - PI * 0.5, s)
+				_set_player_pose("entry_open", s * 0.7)
 				camera_blend_weight = lerpf(camera_blend_weight, 1.0, minf(1.0, dt * 8.0))
 				if t >= 1.0:
-					_enter_phase(Phase.OPEN, 0.28)
-					_tween_door(DOOR_OPEN_RAD, 0.26)
+					_enter_phase(Phase.OPEN, 0.34)
+					_tween_door(true, 0.32)
 			Phase.OPEN:
+				_set_player_pose("entry_open", 1.0)
 				camera_blend_weight = 1.0
 				if t >= 1.0:
-					_enter_phase(Phase.STEP, 0.20)
+					_enter_phase(Phase.STEP, 0.22)
 			Phase.STEP:
-				_player_node.global_position = _door_pos.lerp(_door_pos.lerp(_seat_pos, 0.35), s)
+				_player_node.global_position = _door_pos.lerp(_door_pos.lerp(_seat_pos, 0.4), s)
+				_set_player_pose("entry_climb", s * 0.65)
 				camera_blend_weight = 1.0
 				if t >= 1.0:
 					_enter_phase(Phase.TURN, 0.18)
 			Phase.TURN:
 				_player_node.rotation.y = lerp_angle(_car_yaw - PI * 0.5, _car_yaw, s)
+				_set_player_pose("entry_climb", 0.85)
 				camera_blend_weight = 1.0
 				if t >= 1.0:
 					_enter_phase(Phase.CLIMB, 0.34)
 			Phase.CLIMB:
-				_player_node.global_position = _door_pos.lerp(_seat_pos, 0.35 + 0.65 * s)
-				# Duck head via visual model_root ONLY (never scale CharacterBody3D root in Jolt Physics!)
+				_player_node.global_position = _door_pos.lerp(_seat_pos, 0.4 + 0.6 * s)
+				_set_player_pose("entry_climb", 1.0)
 				var mr_in = _player_node.get("model_root")
 				if mr_in is Node3D:
-					(mr_in as Node3D).position.y = -0.32 * sin(t * PI)
-				# Blend camera back to chase camera ONLY after climb is halfway through!
+					(mr_in as Node3D).position.y = -0.26 * sin(t * PI)
 				camera_blend_weight = lerpf(1.0, 0.0, clampf((t - 0.5) * 2.0, 0.0, 1.0))
 				if t >= 1.0:
 					if mr_in is Node3D:
 						(mr_in as Node3D).position.y = 0.0
+					_set_player_pose("none", 0.0)
 					_player_node.visible = false
-					_enter_phase(Phase.CLOSE, 0.24)
-					_tween_door(0.0, 0.22)
+					_enter_phase(Phase.CLOSE, 0.28)
+					_tween_door(false, 0.26)
 			Phase.CLOSE:
 				camera_blend_weight = lerpf(camera_blend_weight, 0.0, minf(1.0, dt * 8.0))
 				if t >= 1.0:
@@ -258,14 +256,16 @@ func tick(dt: float) -> Dictionary:
 	elif mode == Mode.EXITING:
 		match phase:
 			Phase.OPEN:
+				_set_player_pose("exit_climb", 0.5 + 0.5 * s)
 				camera_blend_weight = lerpf(camera_blend_weight, 1.0, minf(1.0, dt * 8.0))
 				if t >= 1.0:
-					_enter_phase(Phase.CLIMB, 0.30)
+					_enter_phase(Phase.CLIMB, 0.34)
 			Phase.CLIMB:
 				_player_node.global_position = _seat_pos.lerp(_door_pos, s)
+				_set_player_pose("exit_climb", 1.0 - s * 0.4)
 				var mr_out = _player_node.get("model_root")
 				if mr_out is Node3D:
-					(mr_out as Node3D).position.y = -0.32 * sin(t * PI)
+					(mr_out as Node3D).position.y = -0.22 * sin(t * PI)
 				if t >= 1.0:
 					if mr_out is Node3D:
 						(mr_out as Node3D).position.y = 0.0
@@ -273,10 +273,12 @@ func tick(dt: float) -> Dictionary:
 			Phase.AWAY:
 				_player_node.global_position = _door_pos.lerp(_door_pos + left_dir * 0.45, s)
 				_player_node.rotation.y = lerp_angle(_car_yaw + PI * 0.5, _car_yaw + 0.35, s)
+				_set_player_pose("exit_climb", maxf(0.0, 0.6 * (1.0 - s)))
 				camera_blend_weight = lerpf(camera_blend_weight, 0.35, minf(1.0, dt * 6.0))
 				if t >= 1.0:
-					_enter_phase(Phase.CLOSE, 0.24)
-					_tween_door(0.0, 0.22)
+					_set_player_pose("none", 0.0)
+					_enter_phase(Phase.CLOSE, 0.28)
+					_tween_door(false, 0.26)
 			Phase.CLOSE:
 				camera_blend_weight = lerpf(camera_blend_weight, 0.0, minf(1.0, dt * 7.0))
 				if t >= 1.0:
