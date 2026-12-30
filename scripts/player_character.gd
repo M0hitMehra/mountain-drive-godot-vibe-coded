@@ -377,7 +377,7 @@ func step_on_foot(dt: float, world, car_pos: Vector3, weather: float, puddle_lev
 		var pen: float = float(tree_hit["penetration"])
 		global_position.x += tn.x * pen
 		global_position.z += tn.z * pen
-	var bldg_hit: Dictionary = world.check_building_collision(global_position.x, global_position.z, 0.48)
+	var bldg_hit: Dictionary = world.check_prop_collision(global_position.x, global_position.z, 0.48) if world.has_method("check_prop_collision") else world.check_building_collision(global_position.x, global_position.z, 0.48)
 	if bool(bldg_hit["hit"]):
 		var bn: Vector3 = bldg_hit["normal"]
 		var b_pen: float = float(bldg_hit["penetration"])

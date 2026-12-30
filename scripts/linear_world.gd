@@ -42,6 +42,8 @@ var ford_depth_m := 0.30
 var ford_radius := 14.0
 
 var solid_boxes: Array[AABB] = []
+var solid_props: Array[Dictionary] = [] # {x, z, r}
+var solid_prop_count := 0
 var facade_mats: Array[ShaderMaterial] = []
 var lamp_bulb_mat: StandardMaterial3D
 var lamp_cone_mat: ShaderMaterial
@@ -87,6 +89,9 @@ func load_world() -> void:
 	sea_mat.shader = SeaShader
 	sea_mat.set_shader_parameter("shore_z", SHORE_Z)
 
+	solid_boxes.clear()
+	solid_props.clear()
+	solid_prop_count = 0
 	_frond_tex = _make_frond_texture()
 	_build_road_centerline()
 	_build_terrain_mesh()
@@ -191,9 +196,9 @@ func _build_terrain_mesh() -> void:
 			for ix in range(256):
 				var wx := -320.0 + float(ix) * 2.5
 				var hy := ground_height(wx, wz)
-				# Recess slightly beneath paved asphalt & golden sand beach so exact Jolt road/beach meshes win cleanly
-				if wz >= ROAD_MIN_Z and wz <= BEACH_START_Z and absf(wx - rx) <= ROAD_HALF_W + 0.9:
-					hy = _road_y(wz) - 0.18
+				# Wide recess beneath paved asphalt & golden sand beach so ZERO jagged terrain teeth poke through curves!
+				if wz >= ROAD_MIN_Z - 4.0 and wz <= BEACH_START_Z and absf(wx - rx) <= ROAD_HALF_W + 3.2:
+					hy = _road_y(wz) - 0.35
 				elif wz > BEACH_START_Z - 1.5 and wz <= SHORE_Z + 6.0:
 					hy = ground_height(wx, wz) - 0.45
 				elif wz > SHORE_Z + 6.0:
@@ -320,7 +325,7 @@ func _build_highway_and_beach() -> void:
 	sb.add_child(cs)
 	add_child(sb)
 
-	# Concrete sidewalks along Downtown city avenue (z = 112..214)
+	# Concrete sidewalks along Downtown city avenue (z = 112..214) WITH exact Jolt colliders!
 	var sw_mat := StandardMaterial3D.new()
 	sw_mat.albedo_color = Color(0.46, 0.47, 0.49)
 	sw_mat.roughness = 0.88
@@ -333,6 +338,17 @@ func _build_highway_and_beach() -> void:
 		sw.position = Vector3(side * (ROAD_HALF_W + 2.5), 0.08, 163.0)
 		sw.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		add_child(sw)
+		var sw_sb := StaticBody3D.new()
+		sw_sb.collision_layer = 1
+		sw_sb.collision_mask = 0
+		sw_sb.set_meta("surface", "concrete")
+		var sw_cs := CollisionShape3D.new()
+		var sw_bx := BoxShape3D.new()
+		sw_bx.size = bm.size
+		sw_cs.shape = sw_bx
+		sw_sb.add_child(sw_cs)
+		sw_sb.position = sw.position
+		add_child(sw_sb)
 
 	# Golden Sand Beach strip transitioning smoothly from city -> sea shoreline!
 	var beach_st := SurfaceTool.new()
@@ -418,7 +434,7 @@ func _build_mountain_backdrop() -> void:
 		cm.position = pos + Vector3.UP * (h * 0.30)
 		add_child(cm)
 
-	# Scenic lookout stone barrier at Mountain End-of-Road (z = -182m)
+	# Scenic lookout stone barrier at Mountain End-of-Road (z = -182m) WITH solid collision!
 	var bar := MeshInstance3D.new()
 	var bm := BoxMesh.new()
 	bm.size = Vector3(16.0, 1.05, 1.2)
@@ -426,6 +442,7 @@ func _build_mountain_backdrop() -> void:
 	bar.mesh = bm
 	bar.position = Vector3(_road_x(MOUNTAIN_END_Z), _road_y(MOUNTAIN_END_Z) + 0.5, MOUNTAIN_END_Z - 1.5)
 	add_child(bar)
+	_register_prop_box(bar.position, Vector3(16.0, 2.2, 1.8))
 
 func _extract_mesh_entries(scene_path: String, center_xz: bool = false, single_mesh_only: bool = false, pick_node_name: String = "") -> Array:
 	var out: Array = []
@@ -576,15 +593,16 @@ func _build_jungle_and_saplings() -> void:
 		sh_mmi.visibility_range_end = 180.0
 		add_child(sh_mmi)
 
-	# REAL photoscanned CC0 mossy boulders (single centered boulder, shadows off for crisp jungle FPS)
+	# REAL photoscanned CC0 mossy boulders (deeply planted -0.95m so ZERO overhang floats + SOLID collision!)
 	var rock_xfs: Array[Transform3D] = []
 	for _r in range(5):
-		var rz := rng.randf_range(-168.0, 62.0)
+		var rz := rng.randf_range(-168.0, 52.0)
 		var rside := -1.0 if rng.randf() < 0.5 else 1.0
-		var rx := _road_x(rz) + rside * rng.randf_range(11.0, 26.0)
-		var rgy := ground_height(rx, rz) - 0.55
-		var rsc := rng.randf_range(0.75, 1.35)
+		var rx := _road_x(rz) + rside * rng.randf_range(12.2, 26.0)
+		var rsc := rng.randf_range(0.72, 1.15)
+		var rgy := ground_height(rx, rz) - 0.95
 		rock_xfs.append(Transform3D(Basis(Vector3.UP, rng.randf_range(0, TAU)).scaled(Vector3.ONE * rsc), Vector3(rx, rgy, rz)))
+		_register_prop_circle(rx, rz, 1.9 * rsc)
 	_build_mm_from_scene("res://assets/rock_moss_set_01/rock_moss_set_01_1k.gltf", rock_xfs, 2.2, false, 150.0, true, true)
 
 	# 14 DESTRUCTIBLE young fir saplings strictly along outer road shoulders (single centered mesh, alpha-scissor!)
@@ -612,12 +630,13 @@ func _build_jungle_and_saplings() -> void:
 			add_child(pivot)
 			_saplings.append({"node": pivot, "x": x, "z": z, "r": 0.28, "fallen": false, "fall_t": 0.0, "fall_axis": Vector3.RIGHT})
 
-	# Real photoscanned Mountain End-of-Road Concrete Barriers (grounded precisely on mountain lookout road_y!)
+	# Real photoscanned Mountain End-of-Road Concrete Barriers (grounded precisely + SOLID collision!)
 	var bar_xfs: Array[Transform3D] = []
 	for bi in [-1.0, 1.0]:
 		var bx := _road_x(MOUNTAIN_END_Z) + float(bi) * 2.8
 		var by := _road_y(MOUNTAIN_END_Z)
 		bar_xfs.append(Transform3D(Basis.IDENTITY, Vector3(bx, by, MOUNTAIN_END_Z - 1.2)))
+		_register_prop_box(Vector3(bx, by + 0.6, MOUNTAIN_END_Z - 1.2), Vector3(2.2, 1.4, 1.0))
 	_build_mm_from_scene("res://assets/concrete_road_barrier/concrete_road_barrier_1k.gltf", bar_xfs, 1.15, true, 220.0, true, false)
 
 func _build_varied_grass() -> void:
@@ -649,35 +668,39 @@ func _build_potholes_and_puddles() -> void:
 	pothole_positions.clear()
 	pothole_water_meshes.clear()
 	puddle_positions.clear()
+	if water_mat != null:
+		water_mat.render_priority = 1
 	var rim_mat := StandardMaterial3D.new()
-	rim_mat.albedo_color = Color(0.16, 0.12, 0.08)
+	rim_mat.albedo_color = Color(0.14, 0.11, 0.08)
 	rim_mat.roughness = 0.96
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 5050
 	for _i in range(18):
 		var z := rng.randf_range(-140.0, 56.0)
 		var x := _road_x(z) + rng.randf_range(-4.8, 4.8)
-		var y := _road_y(z) + 0.045
+		var asphalt_top := _road_y(z) + 0.050
 		var rad := rng.randf_range(1.15, 2.45)
 		pothole_positions.append(Vector3(x, z, rad))
 		puddle_positions.append(Vector4(x, z, rad, rad * 1.15))
 
-		# Dark muddy pothole rim
+		# Dark muddy rim cleanly raised ABOVE asphalt (top = +0.077 -> ZERO coplanar Z-fighting!)
 		var rim := MeshInstance3D.new()
+		rim.set_meta("pothole_rim", true)
 		var rm := CylinderMesh.new()
-		rm.top_radius = rad * 1.05; rm.bottom_radius = rad * 0.85; rm.height = 0.04; rm.radial_segments = 12
+		rm.top_radius = rad * 1.04; rm.bottom_radius = rad * 0.92; rm.height = 0.05; rm.radial_segments = 16
 		rm.material = rim_mat
 		rim.mesh = rm
-		rim.position = Vector3(x, y - 0.015, z)
+		rim.position = Vector3(x, asphalt_top + 0.002, z)
+		rim.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		add_child(rim)
 
-		# Dynamic rain-water fill plane using the shared ring-buffer ripple shader!
+		# Dynamic rain-water fill plane cleanly separated ABOVE rim (+0.095 -> ZERO flicker at high speed!)
 		var wm := MeshInstance3D.new()
 		var pm := PlaneMesh.new()
-		pm.size = Vector2(rad * 2.1, rad * 2.3)
+		pm.size = Vector2(rad * 1.96, rad * 2.04)
 		pm.material = water_mat
 		wm.mesh = pm
-		wm.position = Vector3(x, y + 0.02, z)
+		wm.position = Vector3(x, asphalt_top + 0.045, z)
 		wm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		add_child(wm)
 		pothole_water_meshes.append(wm)
@@ -751,7 +774,6 @@ func _place_real_building(glb_path: String, base_pos: Vector3, target_h: float, 
 		solid_boxes.append(AABB(root.position - Vector3(half_x * 0.85, 0.0, half_z * 0.85), Vector3(half_x * 1.7, target_h, half_z * 1.7)))
 
 func _build_city_and_enterable_lobbies() -> void:
-	solid_boxes.clear()
 	facade_mats.clear()
 	lamp_lights.clear()
 	lobby_lights.clear()
@@ -776,11 +798,11 @@ func _build_city_and_enterable_lobbies() -> void:
 	for spec in enterable_specs:
 		_build_enterable_skyscraper(spec["pos"], float(spec["side"]), float(spec["h"]), spec["col"], 0.42)
 
-	# High-rise glass skyscrapers (68-86m = ~20-25 stories vs 1.78m player!) framing Downtown skyline
-	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(-52.0, 0.0, 144.0), 74.0, 0.0, Color(0.76, 0.86, 0.98), "downtown_tower", 48.0, 92.0)
-	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(52.0, 0.0, 148.0), 86.0, PI * 0.5, Color(0.84, 0.88, 0.94), "downtown_tower", 48.0, 92.0)
-	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(-54.0, 0.0, 184.0), 68.0, PI, Color(0.78, 0.84, 0.92), "downtown_tower", 48.0, 92.0)
-	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(54.0, 0.0, 188.0), 78.0, -PI * 0.5, Color(0.80, 0.88, 0.96), "downtown_tower", 48.0, 92.0)
+	# High-rise glass skyscrapers at TRUE 1:1 HUMAN SCALE (225-265m -> front doors are 2.2-2.6m tall vs 1.83m player!)
+	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(-66.0, 0.0, 144.0), 235.0, 0.0, Color(0.76, 0.86, 0.98), "downtown_tower", 200.0, 275.0)
+	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(66.0, 0.0, 148.0), 260.0, PI * 0.5, Color(0.84, 0.88, 0.94), "downtown_tower", 200.0, 275.0)
+	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(-68.0, 0.0, 184.0), 225.0, PI, Color(0.78, 0.84, 0.92), "downtown_tower", 200.0, 275.0)
+	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(68.0, 0.0, 188.0), 245.0, -PI * 0.5, Color(0.80, 0.88, 0.96), "downtown_tower", 200.0, 275.0)
 
 	# Unified city streetlights along the avenue (spaced cleanly clear of all 3 lobby doorways!)
 	var pole_m := CylinderMesh.new(); pole_m.top_radius = 0.06; pole_m.bottom_radius = 0.09; pole_m.height = 5.4
@@ -804,6 +826,7 @@ void fragment() {
 		for side in [-1.0, 1.0]:
 			var lp := Vector3(side * 9.0, 0.0, float(lz))
 			var pm := MeshInstance3D.new(); pm.mesh = pole_m; pm.position = lp + Vector3.UP * 2.7; add_child(pm)
+			_register_prop_circle(lp.x, lp.z, 0.28)
 			var bm := MeshInstance3D.new(); bm.mesh = bulb_m; bm.position = lp + Vector3.UP * 5.45; add_child(bm)
 			var cm := MeshInstance3D.new(); cm.mesh = cone_m; cm.position = lp + Vector3.UP * 2.6; add_child(cm)
 			if lamp_lights.size() < 6 and (lz == 120 or lz == 152 or lz == 210):
@@ -829,8 +852,9 @@ func _build_enterable_skyscraper(base_pos: Vector3, side_sign: float, total_h: f
 	var fl := MeshInstance3D.new(); var fm := BoxMesh.new(); fm.size = Vector3(sx, 0.2, sz); fm.material = floor_mat; fl.mesh = fm; fl.position = base_pos + Vector3.UP * 0.14; add_child(fl)
 	# Warm interior lobby light (contained inside lobby walls so it doesn't blow out neighboring facades!)
 	var il := OmniLight3D.new(); il.position = base_pos + Vector3.UP * 4.4; il.omni_range = 11.0; il.light_color = Color(1.0, 0.86, 0.64); il.light_energy = 2.0; add_child(il); lobby_lights.append(il)
-	# Reception desk inside
+	# Reception desk inside WITH solid collision!
 	var desk := MeshInstance3D.new(); var dm := BoxMesh.new(); dm.size = Vector3(1.6, 1.05, 4.2); dm.material = lobby_wall_mat; desk.mesh = dm; desk.position = base_pos + Vector3(side_sign * 3.8, 0.65, 0.0); add_child(desk)
+	_register_prop_box(desk.position, dm.size)
 
 	# Back wall (opposite road)
 	var back_x := base_pos.x + side_sign * (sx * 0.5 - wall_t * 0.5)
@@ -881,14 +905,16 @@ func _build_sea_and_shore() -> void:
 	sea.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(sea)
 
-	# Real photoscanned CC0 Coastal Rock Cliffs flanking the Beach shoreline cleanly (20k tris each, crisp & fast!)
+	# Real photoscanned CC0 Coastal Rock Cliffs firmly planted on outer beach sand (ZERO floating + SOLID collision!)
 	var cr_xfs: Array[Transform3D] = [
-		Transform3D(Basis(Vector3.UP, 0.4).scaled(Vector3(1.1, 0.9, 1.1)), Vector3(-42.0, -2.0, SHORE_Z - 2.0)),
-		Transform3D(Basis(Vector3.UP, 2.1).scaled(Vector3(1.2, 1.0, 1.1)), Vector3(42.0, -2.0, SHORE_Z - 2.0)),
+		Transform3D(Basis(Vector3.UP, 0.4).scaled(Vector3(1.1, 0.9, 1.1)), Vector3(-56.0, -3.4, SHORE_Z - 4.0)),
+		Transform3D(Basis(Vector3.UP, 2.1).scaled(Vector3(1.2, 1.0, 1.1)), Vector3(56.0, -3.4, SHORE_Z - 4.0)),
 	]
 	_build_mm_from_scene("res://assets/rock_face_01/rock_face_01_1k.gltf", cr_xfs, 4.2, false, 240.0, true, true)
+	_register_prop_circle(-56.0, SHORE_Z - 4.0, 3.0)
+	_register_prop_circle(56.0, SHORE_Z - 4.0, 3.2)
 
-	# Real photoscanned CC0 Fire Hydrants along Downtown sidewalks (4 key spots, shadows off for crisp FPS!)
+	# Real photoscanned CC0 Fire Hydrants along Downtown sidewalks (4 key spots + SOLID collision!)
 	var hy_xfs: Array[Transform3D] = [
 		Transform3D(Basis(Vector3.UP, 0.0), Vector3(-7.6, 0.14, 126.0)),
 		Transform3D(Basis(Vector3.UP, PI), Vector3(7.6, 0.14, 152.0)),
@@ -896,6 +922,8 @@ func _build_sea_and_shore() -> void:
 		Transform3D(Basis(Vector3.UP, PI), Vector3(7.6, 0.14, 204.0)),
 	]
 	_build_mm_from_scene("res://assets/fire_hydrant/fire_hydrant_1k.gltf", hy_xfs, 0.88, false, 120.0, true, true)
+	for hx in hy_xfs:
+		_register_prop_circle(hx.origin.x, hx.origin.z, 0.42)
 
 func _add_mm(mesh: Mesh, xfs: Array[Transform3D], cols: Array[Color], shadow: bool, vis_end: float) -> void:
 	if xfs.is_empty(): return
@@ -964,6 +992,25 @@ func check_tree_collision(wx: float, wz: float, car_radius: float = 1.15) -> Dic
 					var d := maxf(sqrt(d2), 0.001)
 					return {"hit": true, "pos": Vector3(tc.x, 0.0, tc.y), "normal": Vector3(vx / d, 0.0, vz / d), "penetration": min_d - d}
 	return {"hit": false}
+
+func _register_prop_circle(px: float, pz: float, pr: float) -> void:
+	solid_props.append({"x": px, "z": pz, "r": pr})
+	solid_prop_count += 1
+
+func _register_prop_box(center: Vector3, sz: Vector3) -> void:
+	solid_boxes.append(AABB(center - sz * 0.5, sz))
+	solid_prop_count += 1
+
+func check_prop_collision(wx: float, wz: float, radius: float = 1.0) -> Dictionary:
+	for p in solid_props:
+		var dx := wx - float(p["x"])
+		var dz := wz - float(p["z"])
+		var min_d := radius + float(p["r"])
+		var d2 := dx * dx + dz * dz
+		if d2 < min_d * min_d:
+			var d := maxf(sqrt(d2), 0.001)
+			return {"hit": true, "pos": Vector3(float(p["x"]), 0.0, float(p["z"])), "normal": Vector3(dx / d, 0.0, dz / d), "penetration": min_d - d}
+	return check_building_collision(wx, wz, radius)
 
 func check_building_collision(wx: float, wz: float, radius: float = 1.15) -> Dictionary:
 	for b in solid_boxes:

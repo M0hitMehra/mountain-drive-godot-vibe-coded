@@ -211,11 +211,12 @@ func _ready() -> void:
 	update_camera(1.0)
 	update_environment()
 	setup_features()
-	car_visual_base_y = car_visual.position.y
+	car_visual_base_y = 0.194 # Match CarConcept.glb real tire bottom (scaled_min_y = -0.194m) so tires sit flush ON road!
 	# Scale default initial CarConcept.glb to match real-life road proportions & bind real door/steering
 	if car_visual.get_child_count() > 0:
 		active_car_model = car_visual.get_child(0) as Node3D
 		active_car_model.scale = Vector3.ONE * float(CAR_PRESETS[0]["scale"])
+		active_car_model.position.y = 0.0
 		car_model_cache["res://assets/CarConcept.glb"] = preload("res://assets/CarConcept.glb")
 		_bind_car_animated_parts(active_car_model, 0)
 		if car_entry != null:
@@ -1272,7 +1273,7 @@ func apply_car_preset(idx: int) -> void:
 				for ch in nd.get_children():
 					stack.append([ch, cur])
 			if not first_m:
-				inst.position.y = -min_y - 0.04
+				inst.position.y = -min_y # Flush on road surface (no -0.04m sinking!)
 			car_visual.add_child(inst)
 			active_car_model = inst
 			_bind_car_animated_parts(inst, current_car_idx)
@@ -1896,8 +1897,8 @@ func _physics_process(dt:float) -> void:
 			decal_pool.stamp_tire_track(car_pos - wr_t * 0.92, car_yaw, surface_id)
 			decal_pool.stamp_tire_track(car_pos + wr_t * 0.92, car_yaw, surface_id)
 
-		# Solid building collisions in Town/Midtown/Downtown (car bounces & slides with damage, NEVER passes through!)
-		var b_hit: Dictionary = world.check_building_collision(car_pos.x, car_pos.z, 1.35)
+		# Solid building & prop collisions (walls, barriers, rocks, hydrants, lamp poles, desks — NEVER pass through!)
+		var b_hit: Dictionary = world.check_prop_collision(car_pos.x, car_pos.z, 1.35) if world.has_method("check_prop_collision") else world.check_building_collision(car_pos.x, car_pos.z, 1.35)
 		if bool(b_hit["hit"]):
 			var bn: Vector3 = b_hit["normal"]
 			var b_pen: float = float(b_hit["penetration"])
@@ -1943,12 +1944,12 @@ func _physics_process(dt:float) -> void:
 			offroad_dust.emitting = (surface_id != "asphalt" and surface_id != "concrete" and surface_id != "water") and absf(speed) > 3.5 and (not destroyed)
 		var target_ground_y: float = 0.0
 		var target_normal := Vector3.UP
-		if surface_id == "asphalt" or surface_id == "sand":
+		if surface_id == "asphalt" or surface_id == "sand" or surface_id == "concrete":
 			var surf := sample_road_surface_jolt(car_pos, near.pos)
-			target_ground_y = float(surf["y"]) + 0.06
+			target_ground_y = float(surf["y"]) + 0.02
 			target_normal = surf["normal"] as Vector3
 		else:
-			target_ground_y = float(world.ground_height(car_pos.x, car_pos.z)) + (0.11 if surface_name == "Dirt Trail" else 0.08)
+			target_ground_y = float(world.ground_height(car_pos.x, car_pos.z)) + 0.04
 			target_normal = world.ground_normal_at(car_pos.x, car_pos.z)
 		# REAL vertical gravity & airborne landing physics (NO longer glued to target_ground_y!)
 		if car_pos.y > target_ground_y + 0.06 or car_vel_y > 0.15:

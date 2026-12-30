@@ -247,6 +247,9 @@ func _setup_world_scans(ctx: Dictionary) -> void:
 	var world: Node3D = world_var as Node3D
 	if not world.has_method("ground_height"):
 		return
+	# LinearWorld owns ALL grounded, collided Terrain3D trees/rocks/props — never double-scatter uncollided copies!
+	if world.has_method("check_prop_collision"):
+		return
 
 	var road_var: Variant = world.get("road")
 	if not (road_var is Array):
