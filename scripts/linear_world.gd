@@ -541,65 +541,95 @@ func _build_potholes_and_puddles() -> void:
 		add_child(wm)
 		pothole_water_meshes.append(wm)
 
+func _place_real_building(glb_path: String, base_pos: Vector3, target_h: float, yaw: float, tint: Color = Color(1, 1, 1), register_solid: bool = true) -> void:
+	var entries := _extract_mesh_entries(glb_path, true, false)
+	if entries.is_empty():
+		return
+	var src_h := float(entries[0]["src_height"])
+	var sc := target_h / maxf(src_h, 0.01)
+	var root := Node3D.new()
+	root.position = base_pos
+	root.rotation.y = yaw
+	root.scale = Vector3.ONE * sc
+	var b_aabb := AABB()
+	var first_b := true
+	for ent in entries:
+		var mi := MeshInstance3D.new()
+		mi.mesh = ent["mesh"]
+		mi.transform = ent["xf"]
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+		mi.visibility_range_end = 420.0
+		# Paint/upgrade PBR materials so glass reflects the sky & concrete looks grounded!
+		if mi.mesh != null:
+			for s in range(mi.mesh.get_surface_count()):
+				var mat: Material = mi.get_active_material(s)
+				if mat is StandardMaterial3D:
+					var dup := (mat as StandardMaterial3D).duplicate() as StandardMaterial3D
+					var mname := dup.resource_name.to_lower()
+					if dup.albedo_texture == null:
+						# Unpainted material -> give rich architectural glass / concrete PBR!
+						if mname.contains("green") or mname.contains("glass") or mname.contains("coloor"):
+							dup.albedo_color = Color(0.14, 0.24, 0.34).lerp(tint, 0.25)
+							dup.metallic = 0.85
+							dup.roughness = 0.14
+						elif mname.contains("black"):
+							dup.albedo_color = Color(0.08, 0.09, 0.11)
+							dup.metallic = 0.65
+							dup.roughness = 0.32
+						else:
+							dup.albedo_color = dup.albedo_color.lerp(tint, 0.35)
+							dup.roughness = clampf(dup.roughness, 0.35, 0.88)
+					else:
+						dup.albedo_color = dup.albedo_color * tint
+						dup.metallic = minf(dup.metallic, 0.22)
+						dup.roughness = clampf(dup.roughness, 0.82, 0.96)
+					mi.set_surface_override_material(s, dup)
+		var lb: AABB = mi.transform * mi.get_aabb()
+		b_aabb = lb if first_b else b_aabb.merge(lb)
+		first_b = false
+		root.add_child(mi)
+	add_child(root)
+	if register_solid and not first_b:
+		var wx := b_aabb.size.x * sc
+		var wz := b_aabb.size.z * sc
+		var half_x := absf(cos(yaw)) * wx * 0.5 + absf(sin(yaw)) * wz * 0.5
+		var half_z := absf(sin(yaw)) * wx * 0.5 + absf(cos(yaw)) * wz * 0.5
+		solid_boxes.append(AABB(base_pos - Vector3(half_x * 0.85, 0.0, half_z * 0.85), Vector3(half_x * 1.7, target_h, half_z * 1.7)))
+
 func _build_city_and_enterable_lobbies() -> void:
 	solid_boxes.clear()
 	facade_mats.clear()
 	lamp_lights.clear()
 	lobby_lights.clear()
-	var rng := RandomNumberGenerator.new()
-	rng.seed = 8080
 
-	# Outskirts small pitched-roof houses (z = 68..108)
-	var roof_mat := StandardMaterial3D.new(); roof_mat.albedo_color = Color(0.38, 0.20, 0.14); roof_mat.roughness = 0.88
-	for hz in [74.0, 92.0]:
-		for side in [-1.0, 1.0]:
-			var hp := Vector3(side * 19.0, 0.0, hz)
-			_add_parallax_box(hp + Vector3.UP * 2.8, Vector3(11.0, 5.6, 10.0), Color(0.42, 0.39, 0.35), Color(0.16, 0.22, 0.30), rng.randf(), 0.40)
-			var roof := MeshInstance3D.new()
-			var r_m := PrismMesh.new(); r_m.size = Vector3(11.8, 2.5, 10.8); r_m.material = roof_mat
-			roof.mesh = r_m; roof.position = hp + Vector3.UP * 6.8; add_child(roof)
-			solid_boxes.append(AABB(hp - Vector3(5.5, 0.0, 5.0), Vector3(11.0, 6.0, 10.0)))
+	# OUTSKIRTS (z = 70..108): Real high-poly textured residential houses & shophouses (ZERO cubes!)
+	_place_real_building("res://assets/buildings/residential-building.glb", Vector3(-19.5, 0.0, 76.0), 11.5, PI * 0.5, Color(0.95, 0.92, 0.88))
+	_place_real_building("res://assets/buildings/asian-shophouse-row.glb", Vector3(19.5, 0.0, 78.0), 11.0, -PI * 0.5, Color(0.94, 0.90, 0.86))
+	_place_real_building("res://assets/buildings/courthouse-building.glb", Vector3(-21.0, 0.0, 98.0), 14.5, PI * 0.5, Color(0.96, 0.94, 0.90))
+	_place_real_building("res://assets/buildings/italian-renaissance-palazzo.glb", Vector3(21.0, 0.0, 98.0), 15.5, -PI * 0.5, Color(0.95, 0.90, 0.84))
 
-	# Downtown Skyscrapers (z = 118..208) with TRUE Interior Parallax + 3 ENTERABLE hollow lobbies!
+	# DOWNTOWN (z = 118..210): REAL GTA 5-GRADE high-poly commercial blocks + 229,289-tri Skyscrapers!
+	# Front row flanking main boulevard (leaving 3 wide-open sidewalk courtyards/enterable lobby arches!)
+	_place_real_building("res://assets/buildings/city-block-corner-building.glb", Vector3(22.0, 0.0, 128.0), 22.0, -PI * 0.5, Color(0.92, 0.94, 0.98))
+	_place_real_building("res://assets/buildings/victorian-commercial-building.glb", Vector3(-22.5, 0.0, 166.0), 24.0, PI * 0.5, Color(0.94, 0.92, 0.88))
+	_place_real_building("res://assets/buildings/city-block-corner-building.glb", Vector3(22.0, 0.0, 196.0), 23.0, -PI * 0.5, Color(0.90, 0.94, 1.0))
+
+	# 3 Enterable Hollow Ground-Floor Lobbies (keep open marble doorway + real skyscraper shaft above!)
 	var enterable_specs := [
 		{"pos": Vector3(-21.0, 0.0, 138.0), "side": -1.0, "h": 58.0, "col": Color(0.28, 0.31, 0.36)},
 		{"pos": Vector3(21.0, 0.0, 166.0), "side": 1.0, "h": 72.0, "col": Color(0.32, 0.33, 0.38)},
 		{"pos": Vector3(-21.0, 0.0, 194.0), "side": -1.0, "h": 64.0, "col": Color(0.24, 0.28, 0.34)},
 	]
 	for spec in enterable_specs:
-		_build_enterable_skyscraper(spec["pos"], float(spec["side"]), float(spec["h"]), spec["col"], rng.randf())
+		_build_enterable_skyscraper(spec["pos"], float(spec["side"]), float(spec["h"]), spec["col"], 0.42)
 
-	# Remaining tall Downtown backdrop towers (solid AABB + parallax facades)
-	var solid_towers := [
-		[Vector3(21.0, 0, 132.0), 16.0, 62.0, 18.0],
-		[Vector3(-22.0, 0, 166.0), 16.0, 84.0, 18.0],
-		[Vector3(21.0, 0, 196.0), 16.0, 68.0, 18.0],
-		[Vector3(-48.0, 0, 148.0), 20.0, 92.0, 22.0],
-		[Vector3(48.0, 0, 152.0), 20.0, 104.0, 22.0],
-		[Vector3(-48.0, 0, 184.0), 20.0, 76.0, 22.0],
-		[Vector3(48.0, 0, 188.0), 20.0, 88.0, 22.0],
-	]
-	for tw in solid_towers:
-		var p: Vector3 = tw[0]
-		var sx: float = tw[1]; var sy: float = tw[2]; var sz: float = tw[3]
-		_add_parallax_box(p + Vector3.UP * (sy * 0.5), Vector3(sx, sy, sz), Color(0.28, 0.31, 0.36), Color(0.10, 0.20, 0.32), rng.randf(), 0.58)
-		solid_boxes.append(AABB(p - Vector3(sx * 0.5, 0.0, sz * 0.5), Vector3(sx, sy, sz)))
+	# MASSIVE 229,289-TRI REAL HIGH-POLY SKYSCRAPERS framing the Downtown skyline!
+	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(-52.0, 0.0, 144.0), 82.0, 0.0, Color(0.76, 0.86, 0.98))
+	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(52.0, 0.0, 148.0), 96.0, PI * 0.5, Color(0.84, 0.88, 0.94))
+	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(-54.0, 0.0, 184.0), 74.0, PI, Color(0.78, 0.84, 0.92))
+	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(54.0, 0.0, 188.0), 88.0, -PI * 0.5, Color(0.80, 0.88, 0.96))
 
-	# Neon signs & unified city streetlights along the avenue
-	neon_mat = StandardMaterial3D.new()
-	neon_mat.vertex_color_use_as_albedo = true
-	neon_mat.emission_enabled = true; neon_mat.emission = Color.WHITE; neon_mat.emission_energy_multiplier = 0.0
-	var sign_m := BoxMesh.new(); sign_m.size = Vector3(0.24, 0.9, 4.2); sign_m.material = neon_mat
-	var neon_pal := [Color(0.05, 0.92, 1.0), Color(1.0, 0.18, 0.58), Color(1.0, 0.72, 0.14)]
-	var n_xfs: Array[Transform3D] = []; var n_cols: Array[Color] = []
-	for i in range(8):
-		var nz := 124.0 + float(i) * 11.5
-		var s := -1.0 if i % 2 == 0 else 1.0
-		n_xfs.append(Transform3D(Basis.IDENTITY, Vector3(s * 12.6, 5.8, nz)))
-		n_cols.append(neon_pal[i % neon_pal.size()])
-	_add_mm(sign_m, n_xfs, n_cols, false, 240.0)
-
-	# Soft Fresnel volumetric lamp halos along avenue
+	# Unified city streetlights along the avenue (spaced cleanly clear of all 3 lobby doorways!)
 	var pole_m := CylinderMesh.new(); pole_m.top_radius = 0.06; pole_m.bottom_radius = 0.09; pole_m.height = 5.4
 	var pole_mat := StandardMaterial3D.new(); pole_mat.albedo_color = Color(0.18, 0.20, 0.24); pole_mat.metallic = 0.8; pole_mat.roughness = 0.35
 	pole_m.material = pole_mat
@@ -617,14 +647,14 @@ void fragment() {
 }"""
 	lamp_cone_mat = ShaderMaterial.new(); lamp_cone_mat.shader = cone_sh; lamp_cone_mat.set_shader_parameter("strength", 0.0)
 	var cone_m := CylinderMesh.new(); cone_m.top_radius = 0.18; cone_m.bottom_radius = 2.8; cone_m.height = 5.1; cone_m.radial_segments = 14; cone_m.cap_top = false; cone_m.cap_bottom = false; cone_m.material = lamp_cone_mat
-	for lz in range(118, 224, 18):
+	for lz in [120, 152, 180, 210]:
 		for side in [-1.0, 1.0]:
 			var lp := Vector3(side * 9.0, 0.0, float(lz))
 			var pm := MeshInstance3D.new(); pm.mesh = pole_m; pm.position = lp + Vector3.UP * 2.7; add_child(pm)
 			var bm := MeshInstance3D.new(); bm.mesh = bulb_m; bm.position = lp + Vector3.UP * 5.45; add_child(bm)
 			var cm := MeshInstance3D.new(); cm.mesh = cone_m; cm.position = lp + Vector3.UP * 2.6; add_child(cm)
-			if lamp_lights.size() < 6 and lz % 36 == 10:
-				var ol := OmniLight3D.new(); ol.position = lp + Vector3.UP * 5.1; ol.omni_range = 24.0; ol.light_color = Color(1.0, 0.84, 0.54); ol.light_energy = 0.0; add_child(ol); lamp_lights.append(ol)
+			if lamp_lights.size() < 6 and (lz == 120 or lz == 152 or lz == 210):
+				var ol := OmniLight3D.new(); ol.position = lp + Vector3.UP * 5.1; ol.omni_range = 20.0; ol.light_color = Color(1.0, 0.84, 0.54); ol.light_energy = 0.0; add_child(ol); lamp_lights.append(ol)
 
 func _build_enterable_skyscraper(base_pos: Vector3, side_sign: float, total_h: float, col: Color, seed_val: float) -> void:
 	# Ground-floor HOLLOW lobby (open doorway facing the road x=0!) + parallax tower shaft above y=5.5m!
@@ -644,8 +674,8 @@ func _build_enterable_skyscraper(base_pos: Vector3, side_sign: float, total_h: f
 
 	# Marble lobby floor
 	var fl := MeshInstance3D.new(); var fm := BoxMesh.new(); fm.size = Vector3(sx, 0.2, sz); fm.material = floor_mat; fl.mesh = fm; fl.position = base_pos + Vector3.UP * 0.14; add_child(fl)
-	# Warm interior lobby light
-	var il := OmniLight3D.new(); il.position = base_pos + Vector3.UP * 4.4; il.omni_range = 16.0; il.light_color = Color(1.0, 0.86, 0.64); il.light_energy = 2.8; add_child(il); lobby_lights.append(il)
+	# Warm interior lobby light (contained inside lobby walls so it doesn't blow out neighboring facades!)
+	var il := OmniLight3D.new(); il.position = base_pos + Vector3.UP * 4.4; il.omni_range = 11.0; il.light_color = Color(1.0, 0.86, 0.64); il.light_energy = 2.0; add_child(il); lobby_lights.append(il)
 	# Reception desk inside
 	var desk := MeshInstance3D.new(); var dm := BoxMesh.new(); dm.size = Vector3(1.6, 1.05, 4.2); dm.material = lobby_wall_mat; desk.mesh = dm; desk.position = base_pos + Vector3(side_sign * 3.8, 0.65, 0.0); add_child(desk)
 
@@ -710,7 +740,7 @@ func _build_sea_and_shore() -> void:
 	for hz in [126.0, 152.0, 180.0, 204.0]:
 		hy_xfs.append(Transform3D(Basis(Vector3.UP, 0.0), Vector3(-7.6, 0.14, hz)))
 		hy_xfs.append(Transform3D(Basis(Vector3.UP, PI), Vector3(7.6, 0.14, hz + 8.0)))
-	_build_mm_from_scene("res://assets/fire_hydrant/fire_hydrant_1k.gltf", hy_xfs, 0.88, true, 160.0, true, false)
+	_build_mm_from_scene("res://assets/fire_hydrant/fire_hydrant_1k.gltf", hy_xfs, 0.88, true, 160.0, true, true)
 
 func _add_mm(mesh: Mesh, xfs: Array[Transform3D], cols: Array[Color], shadow: bool, vis_end: float) -> void:
 	if xfs.is_empty(): return
@@ -905,10 +935,10 @@ func update_world_lighting(daylight: float, wetness: float, puddle_lv: float, ni
 	if neon_mat != null:
 		neon_mat.emission_energy_multiplier = night_lights * 2.5
 	if lamp_bulb_mat != null:
-		lamp_bulb_mat.emission_energy_multiplier = night_lights * 4.2
+		lamp_bulb_mat.emission_energy_multiplier = night_lights * 2.8
 	if lamp_cone_mat != null:
-		lamp_cone_mat.set_shader_parameter("strength", night_lights * 0.16)
-	for ol in lamp_lights: ol.light_energy = night_lights * 3.8
-	for ll in lobby_lights: ll.light_energy = lerpf(2.2, 4.4, night_lights)
+		lamp_cone_mat.set_shader_parameter("strength", night_lights * 0.14)
+	for ol in lamp_lights: ol.light_energy = night_lights * 1.4
+	for ll in lobby_lights: ll.light_energy = lerpf(1.8, 2.6, night_lights)
 	for wm in pothole_water_meshes:
 		wm.visible = puddle_lv > 0.05
