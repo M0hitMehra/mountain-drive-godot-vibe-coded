@@ -12,7 +12,7 @@ const SurfaceType = preload("res://scripts/surface_type.gd")
 const FacadeShader = preload("res://shaders/skyscraper_facade.gdshader")
 const SeaShader = preload("res://shaders/sea_water.gdshader")
 
-const ROAD_MIN_Z := -184.0
+const ROAD_MIN_Z := -186.0
 const ROAD_MAX_Z := 262.0
 const MOUNTAIN_END_Z := -182.0
 const BEACH_START_Z := 214.0
@@ -56,6 +56,9 @@ var _saplings: Array[Dictionary] = [] # {node, x, z, r, fallen, fall_t, fall_axi
 var _ripple_buf: Array[Vector4] = []
 var _ripple_idx: int = 0
 var _ripple_time: float = 0.0
+var terrain_node: Node3D = null
+var tree_placements: Array[Transform3D] = []
+var tree_mesh_aabb: AABB = AABB()
 var _frond_tex: ImageTexture
 var _falling_saplings: Array[Dictionary] = []
 
@@ -156,7 +159,7 @@ func _build_road_centerline() -> void:
 	road.clear()
 	cumulative.clear()
 	road_length = 0.0
-	var steps := 112
+	var steps := 224
 	for i in range(steps + 1):
 		var z := lerpf(ROAD_MIN_Z, SHORE_Z, float(i) / float(steps))
 		var p := Vector3(_road_x(z), _road_y(z), z)
@@ -166,6 +169,58 @@ func _build_road_centerline() -> void:
 		cumulative.append(road_length)
 
 func _build_terrain_mesh() -> void:
+	# Mount real Terrain3D v1.1.0 node (Full / Game Jolt Physics collision + GPU clipmap LOD!)
+	if ClassDB.class_exists("Terrain3D"):
+		var t3d: Node3D = ClassDB.instantiate("Terrain3D") as Node3D
+		t3d.name = "LinearTerrain3D"
+		t3d.set("region_size", 256)
+		t3d.set("vertex_spacing", 2.5)
+		t3d.set("collision_mode", 3) # Full / Game (Jolt Physics active across whole region!)
+		t3d.set("collision_layer", 1)
+		t3d.set("collision_mask", 1)
+		t3d.set("show_checkered", false)
+		t3d.set("free_editor_textures", false)
+		add_child(t3d)
+		terrain_node = t3d
+
+		# 256x256 RF heightmap spanning [-320..+320] in X & Z (2.5m vertex spacing)
+		var h_img := Image.create(256, 256, false, Image.FORMAT_RF)
+		for iz in range(256):
+			var wz := -320.0 + float(iz) * 2.5
+			var rx := _road_x(wz)
+			for ix in range(256):
+				var wx := -320.0 + float(ix) * 2.5
+				var hy := ground_height(wx, wz)
+				# Recess slightly beneath paved asphalt & golden sand beach so exact Jolt road/beach meshes win cleanly
+				if wz >= ROAD_MIN_Z and wz <= BEACH_START_Z and absf(wx - rx) <= ROAD_HALF_W + 0.9:
+					hy = _road_y(wz) - 0.18
+				elif wz > BEACH_START_Z - 1.5 and wz <= SHORE_Z + 6.0:
+					hy = ground_height(wx, wz) - 0.45
+				elif wz > SHORE_Z + 6.0:
+					# Dip deeply below CoastalSeaOcean so NO Terrain3D skirt appears on the ocean horizon!
+					hy = -14.0
+				h_img.set_pixel(ix, iz, Color(hy, 0.0, 0.0, 1.0))
+		var td = t3d.get("data")
+		if td != null:
+			td.call("import_images", [h_img, null, null], Vector3(-320.0, 0.0, -320.0), 0.0, 1.0)
+			td.call("update_maps", 0, true, false)
+
+		# Real PBR forest texture via Terrain3DAssets + hide default FLAT horizon plane over the sea
+		var tmat = t3d.get("material")
+		if tmat != null:
+			tmat.set("world_background", 0)
+		var assets = t3d.get("assets")
+		if assets != null and ClassDB.class_exists("Terrain3DTextureAsset"):
+			var forest_tex = ClassDB.instantiate("Terrain3DTextureAsset")
+			forest_tex.call("set_name", "Forest")
+			forest_tex.call("set_albedo_texture", preload("res://assets/forest_diff.jpg"))
+			forest_tex.call("set_normal_texture", preload("res://assets/forest_nor.jpg"))
+			forest_tex.call("set_uv_scale", 0.18)
+			forest_tex.call("set_albedo_color", Color(0.86, 0.92, 0.82))
+			assets.call("set_texture_asset", 0, forest_tex)
+			assets.call("update_texture_list")
+		return
+
 	var nx := 72
 	var nz := 112
 	var min_x := -185.0
@@ -206,25 +261,41 @@ func _build_terrain_mesh() -> void:
 	add_child(mi)
 
 func _build_highway_and_beach() -> void:
-	# Main linear asphalt road from Mountain Peak (-184m) to City/Beach border (+214m)
+	# Main linear asphalt road from Mountain Peak (-186m) to City/Beach border (+214m)
+	# Precompute smooth shared cross-section vertices so ZERO hairline gaps exist between curved segments!
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var v_c := 0.0
+	var left_pts: Array[Vector3] = []
+	var right_pts: Array[Vector3] = []
+	var v_coords: PackedFloat32Array = []
+	var v_acc := 0.0
+	for i in range(road.size()):
+		var p := road[i]
+		var p_prev := road[maxi(0, i - 1)]
+		var p_next := road[mini(road.size() - 1, i + 1)]
+		var dir := (p_next - p_prev)
+		dir.y = 0.0
+		dir = dir.normalized() if dir.length_squared() > 0.0001 else Vector3.BACK
+		var r_v := Vector3(dir.z, 0.0, -dir.x).normalized() * (ROAD_HALF_W + 0.25)
+		left_pts.append(p - r_v + Vector3.UP * 0.05)
+		right_pts.append(p + r_v + Vector3.UP * 0.05)
+		if i > 0:
+			v_acc += road[i - 1].distance_to(p) * 0.14
+		v_coords.append(v_acc)
 	for i in range(road.size() - 1):
-		var p0 := road[i]
-		var p1 := road[i + 1]
-		if p0.z >= BEACH_START_Z:
+		if road[i].z >= BEACH_START_Z + 1.0:
 			break
-		var dir := (p1 - p0).normalized()
-		var r_v := Vector3(dir.z, 0.0, -dir.x).normalized() * ROAD_HALF_W
-		var vn := v_c + p0.distance_to(p1) * 0.14
-		st.set_normal(Vector3.UP); st.set_uv(Vector2(0, v_c)); st.add_vertex(p0 - r_v + Vector3.UP * 0.05)
-		st.set_normal(Vector3.UP); st.set_uv(Vector2(1, v_c)); st.add_vertex(p0 + r_v + Vector3.UP * 0.05)
-		st.set_normal(Vector3.UP); st.set_uv(Vector2(0, vn)); st.add_vertex(p1 - r_v + Vector3.UP * 0.05)
-		st.set_normal(Vector3.UP); st.set_uv(Vector2(1, v_c)); st.add_vertex(p0 + r_v + Vector3.UP * 0.05)
-		st.set_normal(Vector3.UP); st.set_uv(Vector2(1, vn)); st.add_vertex(p1 + r_v + Vector3.UP * 0.05)
-		st.set_normal(Vector3.UP); st.set_uv(Vector2(0, vn)); st.add_vertex(p1 - r_v + Vector3.UP * 0.05)
-		v_c = vn
+		var l0 := left_pts[i]; var r0 := right_pts[i]
+		var l1 := left_pts[i + 1]; var r1 := right_pts[i + 1]
+		var v0 := v_coords[i]; var v1 := v_coords[i + 1]
+		var n := (r0 - l0).cross(l1 - l0).normalized()
+		if n.y < 0.0: n = -n
+		st.set_normal(n); st.set_uv(Vector2(0, v0)); st.add_vertex(l0)
+		st.set_normal(n); st.set_uv(Vector2(1, v0)); st.add_vertex(r0)
+		st.set_normal(n); st.set_uv(Vector2(0, v1)); st.add_vertex(l1)
+		st.set_normal(n); st.set_uv(Vector2(1, v0)); st.add_vertex(r0)
+		st.set_normal(n); st.set_uv(Vector2(1, v1)); st.add_vertex(r1)
+		st.set_normal(n); st.set_uv(Vector2(0, v1)); st.add_vertex(l1)
 	var road_mesh := st.commit()
 	var st_t := SurfaceTool.new()
 	st_t.create_from(road_mesh, 0)
@@ -235,6 +306,19 @@ func _build_highway_and_beach() -> void:
 	road_mi.material_override = road_mat
 	road_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(road_mi)
+
+	# Exact Jolt Physics trimesh road collider matching EVERY curve & slope (-186m .. +214m)!
+	var sb := StaticBody3D.new()
+	sb.name = "HighwayJoltCollider"
+	sb.collision_layer = 1
+	sb.collision_mask = 0
+	sb.set_meta("surface", "asphalt")
+	var cs := CollisionShape3D.new()
+	var road_trimesh := road_mi.mesh.create_trimesh_shape()
+	road_trimesh.backface_collision = true
+	cs.shape = road_trimesh
+	sb.add_child(cs)
+	add_child(sb)
 
 	# Concrete sidewalks along Downtown city avenue (z = 112..214)
 	var sw_mat := StandardMaterial3D.new()
@@ -250,32 +334,45 @@ func _build_highway_and_beach() -> void:
 		sw.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		add_child(sw)
 
-	# Solid Jolt road collider for raycast ground sync
-	var sb := StaticBody3D.new()
-	sb.collision_layer = 1
-	sb.set_meta("surface", "asphalt")
-	var cs := CollisionShape3D.new()
-	var bx := BoxShape3D.new()
-	bx.size = Vector3(ROAD_HALF_W * 2.0, 0.4, 400.0)
-	cs.shape = bx
-	sb.add_child(cs)
-	sb.position = Vector3(0, -0.18, 14.0)
-	add_child(sb)
-
 	# Golden Sand Beach strip transitioning smoothly from city -> sea shoreline!
+	var beach_st := SurfaceTool.new()
+	beach_st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var bz0 := BEACH_START_Z - 1.0
+	var bz1 := ROAD_MAX_Z + 4.0
+	var b_segs := 18
+	for bi in range(b_segs):
+		var z0 := lerpf(bz0, bz1, float(bi) / float(b_segs))
+		var z1 := lerpf(bz0, bz1, float(bi + 1) / float(b_segs))
+		var y0 := ground_height(0.0, z0)
+		var y1 := ground_height(0.0, z1)
+		beach_st.set_normal(Vector3.UP); beach_st.set_uv(Vector2(0, bi)); beach_st.add_vertex(Vector3(-160.0, y0, z0))
+		beach_st.set_normal(Vector3.UP); beach_st.set_uv(Vector2(1, bi)); beach_st.add_vertex(Vector3(160.0, y0, z0))
+		beach_st.set_normal(Vector3.UP); beach_st.set_uv(Vector2(0, bi + 1)); beach_st.add_vertex(Vector3(-160.0, y1, z1))
+		beach_st.set_normal(Vector3.UP); beach_st.set_uv(Vector2(1, bi)); beach_st.add_vertex(Vector3(160.0, y0, z0))
+		beach_st.set_normal(Vector3.UP); beach_st.set_uv(Vector2(1, bi + 1)); beach_st.add_vertex(Vector3(160.0, y1, z1))
+		beach_st.set_normal(Vector3.UP); beach_st.set_uv(Vector2(0, bi + 1)); beach_st.add_vertex(Vector3(-160.0, y1, z1))
 	var beach_mat := StandardMaterial3D.new()
 	beach_mat.albedo_color = Color(0.82, 0.72, 0.50)
 	beach_mat.roughness = 0.94
 	var beach := MeshInstance3D.new()
 	beach.name = "GoldenSandBeach"
-	var bpm := BoxMesh.new()
-	bpm.size = Vector3(320.0, 0.3, 56.0)
-	bpm.material = beach_mat
-	beach.mesh = bpm
-	beach.position = Vector3(0, -1.15, 240.0)
-	beach.rotation.x = 0.036
+	beach.mesh = beach_st.commit()
+	beach.material_override = beach_mat
 	beach.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(beach)
+
+	# Exact Jolt trimesh collider for the sloped golden sand beach!
+	var beach_sb := StaticBody3D.new()
+	beach_sb.name = "BeachJoltCollider"
+	beach_sb.collision_layer = 1
+	beach_sb.collision_mask = 0
+	beach_sb.set_meta("surface", "sand")
+	var beach_cs := CollisionShape3D.new()
+	var beach_trimesh := beach.mesh.create_trimesh_shape()
+	beach_trimesh.backface_collision = true
+	beach_cs.shape = beach_trimesh
+	beach_sb.add_child(beach_cs)
+	add_child(beach_sb)
 
 func _build_mountain_backdrop() -> void:
 	# Dramatic towering snow-capped alpine peaks directly ahead (-Z) at the end of the road!
@@ -330,7 +427,7 @@ func _build_mountain_backdrop() -> void:
 	bar.position = Vector3(_road_x(MOUNTAIN_END_Z), _road_y(MOUNTAIN_END_Z) + 0.5, MOUNTAIN_END_Z - 1.5)
 	add_child(bar)
 
-func _extract_mesh_entries(scene_path: String, center_xz: bool = false, single_mesh_only: bool = false) -> Array:
+func _extract_mesh_entries(scene_path: String, center_xz: bool = false, single_mesh_only: bool = false, pick_node_name: String = "") -> Array:
 	var out: Array = []
 	if not ResourceLoader.exists(scene_path):
 		return out
@@ -356,13 +453,14 @@ func _extract_mesh_entries(scene_path: String, center_xz: bool = false, single_m
 		if nd is MeshInstance3D and (nd as MeshInstance3D).mesh != null:
 			var mi := nd as MeshInstance3D
 			var b: AABB = cur * mi.get_aabb()
-			min_y = b.position.y if not found else minf(min_y, b.position.y)
-			max_y = b.end.y if not found else maxf(max_y, b.end.y)
-			sum_cx += b.get_center().x
-			sum_cz += b.get_center().z
-			cnt += 1
-			found = true
-			raw_meshes.append({"mesh": mi.mesh, "xf": cur, "aabb": b})
+			if pick_node_name.is_empty() or mi.name == pick_node_name:
+				min_y = b.position.y if not found else minf(min_y, b.position.y)
+				max_y = b.end.y if not found else maxf(max_y, b.end.y)
+				sum_cx += b.get_center().x
+				sum_cz += b.get_center().z
+				cnt += 1
+				found = true
+				raw_meshes.append({"mesh": mi.mesh, "xf": cur, "aabb": b, "name": mi.name})
 		for ch in nd.get_children():
 			stack.append([ch, cur])
 	if single_mesh_only and raw_meshes.size() > 1:
@@ -388,16 +486,30 @@ func _extract_mesh_entries(scene_path: String, center_xz: bool = false, single_m
 	inst.free()
 	return out
 
-func _build_mm_from_scene(scene_path: String, placements: Array[Transform3D], target_h: float, cast_sh: bool, vis_end: float, center_xz: bool = false, single_mesh_only: bool = false) -> void:
+func _optimize_foliage_alpha_scissor(mesh: Mesh) -> void:
+	if mesh == null:
+		return
+	for s in range(mesh.get_surface_count()):
+		var mat := mesh.surface_get_material(s)
+		if mat is StandardMaterial3D:
+			var sm := mat as StandardMaterial3D
+			if sm.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA:
+				sm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
+				sm.alpha_scissor_threshold = 0.12
+				sm.cull_mode = BaseMaterial3D.CULL_DISABLED
+
+func _build_mm_from_scene(scene_path: String, placements: Array[Transform3D], target_h: float, cast_sh: bool, vis_end: float, center_xz: bool = false, single_mesh_only: bool = false, pick_node_name: String = "") -> void:
 	if placements.is_empty():
 		return
-	var entries := _extract_mesh_entries(scene_path, center_xz, single_mesh_only)
+	var entries := _extract_mesh_entries(scene_path, center_xz, single_mesh_only, pick_node_name)
 	if entries.is_empty():
 		return
 	var src_h := float(entries[0]["src_height"])
 	var norm_s := target_h / maxf(src_h, 0.01)
 	var norm_b := Basis.IDENTITY.scaled(Vector3.ONE * norm_s)
 	for ent in entries:
+		if not pick_node_name.is_empty():
+			_optimize_foliage_alpha_scissor(ent["mesh"])
 		var mm := MultiMesh.new()
 		mm.transform_format = MultiMesh.TRANSFORM_3D
 		mm.mesh = ent["mesh"]
@@ -417,45 +529,74 @@ func _build_jungle_and_saplings() -> void:
 	_saplings.clear()
 	_falling_saplings.clear()
 
-	# REAL HIGH-POLY PHOTOSCANNED CC0 fir_hero.glb (163,627 tris, centered XZ so ZERO trees hit the road!)
+	# SINGLE centered high-poly photoscanned fir tree ('fir_tree_01_c_LOD0' = 11,413 tris, alpha-scissor!)
+	# Fixes BOTH flying sibling trees (fir_hero.glb packed 3 trees spanning 18.5m!) AND 19M-tri FPS drop!
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 2029
 	var fir_xfs: Array[Transform3D] = []
-	for _i in range(92):
+	var trunk_shadow_xfs: Array[Transform3D] = []
+	tree_placements.clear()
+	var fir_probe := _extract_mesh_entries("res://assets/fir_hero.glb", true, false, "fir_tree_01_c_LOD0")
+	var fir_src_h := float(fir_probe[0]["src_height"]) if not fir_probe.is_empty() else 14.49
+	var fir_norm_s := 15.5 / maxf(fir_src_h, 0.01)
+	if not fir_probe.is_empty():
+		var f_adj: Transform3D = fir_probe[0]["xf"]
+		var fb := Basis.IDENTITY.scaled(Vector3.ONE * fir_norm_s)
+		tree_mesh_aabb = Transform3D(fb * f_adj.basis, fb * f_adj.origin) * (fir_probe[0]["mesh"] as Mesh).get_aabb()
+	for _i in range(44):
 		var z := rng.randf_range(-176.0, 102.0)
-		var out_fade := 1.0 if z < 55.0 else lerpf(1.0, 0.20, (z - 55.0) / 47.0)
+		var out_fade := 1.0 if z < 55.0 else lerpf(1.0, 0.25, (z - 55.0) / 47.0)
 		if rng.randf() > out_fade:
 			continue
 		var side := -1.0 if rng.randf() < 0.5 else 1.0
-		var x := _road_x(z) + side * rng.randf_range(12.2, 56.0)
-		var gy := ground_height(x, z) - 0.55
-		var thick := rng.randf_range(0.85, 1.38)
-		var h_sc := rng.randf_range(0.75, 1.45)
+		var x := _road_x(z) + side * rng.randf_range(12.8, 54.0)
+		var gy := ground_height(x, z) - 0.35
+		var thick := rng.randf_range(0.88, 1.32)
+		var h_sc := rng.randf_range(0.78, 1.38)
 		var b := Basis(Vector3.UP, rng.randf_range(0, TAU)).scaled(Vector3(thick, h_sc, thick))
-		fir_xfs.append(Transform3D(b, Vector3(x, gy, z)))
+		var t_xf := Transform3D(b, Vector3(x, gy, z))
+		fir_xfs.append(t_xf)
+		tree_placements.append(t_xf)
+		trunk_shadow_xfs.append(Transform3D(Basis.IDENTITY.scaled(Vector3(thick, h_sc, thick)), Vector3(x, gy + 7.2 * h_sc, z)))
 		_register_tree(x, z, 0.48 * thick)
-	_build_mm_from_scene("res://assets/fir_hero.glb", fir_xfs, 15.5, true, 210.0, true, false)
+	_build_mm_from_scene("res://assets/fir_hero.glb", fir_xfs, 15.5, false, 210.0, true, false, "fir_tree_01_c_LOD0")
+	# Lightweight real-time trunk/canopy shadow proxy (SHADOWS_ONLY -> crisp shadows, < 4K tris!)
+	if not trunk_shadow_xfs.is_empty():
+		var sh_mesh := CylinderMesh.new()
+		sh_mesh.top_radius = 0.2; sh_mesh.bottom_radius = 2.6; sh_mesh.height = 14.4; sh_mesh.radial_segments = 6
+		var sh_mm := MultiMesh.new()
+		sh_mm.transform_format = MultiMesh.TRANSFORM_3D
+		sh_mm.mesh = sh_mesh
+		sh_mm.instance_count = trunk_shadow_xfs.size()
+		for i in range(trunk_shadow_xfs.size()):
+			sh_mm.set_instance_transform(i, trunk_shadow_xfs[i])
+		var sh_mmi := MultiMeshInstance3D.new()
+		sh_mmi.multimesh = sh_mm
+		sh_mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
+		sh_mmi.visibility_range_end = 180.0
+		add_child(sh_mmi)
 
-	# REAL HIGH-POLY PHOTOSCANNED CC0 mossy boulders (single centered boulder per placement, planted -0.65m deep!)
+	# REAL photoscanned CC0 mossy boulders (single centered boulder, shadows off for crisp jungle FPS)
 	var rock_xfs: Array[Transform3D] = []
-	for _r in range(18):
+	for _r in range(5):
 		var rz := rng.randf_range(-168.0, 62.0)
 		var rside := -1.0 if rng.randf() < 0.5 else 1.0
-		var rx := _road_x(rz) + rside * rng.randf_range(10.8, 26.0)
-		var rgy := ground_height(rx, rz) - 0.65
+		var rx := _road_x(rz) + rside * rng.randf_range(11.0, 26.0)
+		var rgy := ground_height(rx, rz) - 0.55
 		var rsc := rng.randf_range(0.75, 1.35)
 		rock_xfs.append(Transform3D(Basis(Vector3.UP, rng.randf_range(0, TAU)).scaled(Vector3.ONE * rsc), Vector3(rx, rgy, rz)))
-	_build_mm_from_scene("res://assets/rock_moss_set_01/rock_moss_set_01_1k.gltf", rock_xfs, 2.2, true, 165.0, true, true)
+	_build_mm_from_scene("res://assets/rock_moss_set_01/rock_moss_set_01_1k.gltf", rock_xfs, 2.2, false, 150.0, true, true)
 
-	# 16 DESTRUCTIBLE real photoscanned young fir saplings strictly along the OUTER road shoulders!
-	var sap_entries := _extract_mesh_entries("res://assets/fir_hero.glb", true, false)
+	# 14 DESTRUCTIBLE young fir saplings strictly along outer road shoulders (single centered mesh, alpha-scissor!)
+	var sap_entries := _extract_mesh_entries("res://assets/fir_hero.glb", true, false, "fir_tree_01_c_LOD0")
 	if not sap_entries.is_empty():
+		_optimize_foliage_alpha_scissor(sap_entries[0]["mesh"])
 		var src_h := float(sap_entries[0]["src_height"])
-		for s_i in range(16):
+		for s_i in range(14):
 			var z := rng.randf_range(-155.0, 50.0)
 			var side := -1.0 if s_i % 2 == 0 else 1.0
-			var x := _road_x(z) + side * rng.randf_range(9.4, 12.6)
-			var gy := ground_height(x, z) - 0.35
+			var x := _road_x(z) + side * rng.randf_range(9.8, 12.6)
+			var gy := ground_height(x, z) - 0.25
 			var target_sap_h := rng.randf_range(4.4, 6.2)
 			var sc := target_sap_h / maxf(src_h, 0.01)
 			var pivot := Node3D.new()
@@ -466,43 +607,43 @@ func _build_jungle_and_saplings() -> void:
 				mi.mesh = ent["mesh"]
 				mi.transform = ent["xf"]
 				mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
-				mi.visibility_range_end = 150.0
+				mi.visibility_range_end = 135.0
 				pivot.add_child(mi)
 			add_child(pivot)
 			_saplings.append({"node": pivot, "x": x, "z": z, "r": 0.28, "fallen": false, "fall_t": 0.0, "fall_axis": Vector3.RIGHT})
 
-	# Real photoscanned Mountain End-of-Road Concrete Barriers (60,928 tris!)
+	# Real photoscanned Mountain End-of-Road Concrete Barriers (grounded precisely on mountain lookout road_y!)
 	var bar_xfs: Array[Transform3D] = []
-	for bi in range(-2, 3):
-		var bx := _road_x(MOUNTAIN_END_Z) + float(bi) * 2.6
+	for bi in [-1.0, 1.0]:
+		var bx := _road_x(MOUNTAIN_END_Z) + float(bi) * 2.8
 		var by := _road_y(MOUNTAIN_END_Z)
 		bar_xfs.append(Transform3D(Basis.IDENTITY, Vector3(bx, by, MOUNTAIN_END_Z - 1.2)))
 	_build_mm_from_scene("res://assets/concrete_road_barrier/concrete_road_barrier_1k.gltf", bar_xfs, 1.15, true, 220.0, true, false)
 
 func _build_varied_grass() -> void:
-	# REAL HIGH-POLY PHOTOSCANNED CC0 grass_medium_01 + fern_02 (centered XZ, strictly off asphalt!)
+	# REAL photoscanned CC0 grass_medium_01 + fern_02 (optimized instance counts for smooth jungle FPS!)
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 3030
 	var grass_xfs: Array[Transform3D] = []
-	for _k in range(130):
+	for _k in range(22):
 		var z := rng.randf_range(-168.0, 96.0)
 		var side := -1.0 if rng.randf() < 0.5 else 1.0
-		var x := _road_x(z) + side * rng.randf_range(8.2, 22.0)
+		var x := _road_x(z) + side * rng.randf_range(8.6, 22.0)
 		var gy := ground_height(x, z) - 0.14
 		var w_sc := rng.randf_range(0.85, 1.65)
 		var h_sc := rng.randf_range(0.75, 1.85)
 		grass_xfs.append(Transform3D(Basis(Vector3.UP, rng.randf_range(0, TAU)).scaled(Vector3(w_sc, h_sc, w_sc)), Vector3(x, gy, z)))
-	_build_mm_from_scene("res://assets/grass_medium_01/grass_medium_01_1k.gltf", grass_xfs, 0.72, false, 95.0, true, true)
+	_build_mm_from_scene("res://assets/grass_medium_01/grass_medium_01_1k.gltf", grass_xfs, 0.72, false, 85.0, true, true)
 
 	var fern_xfs: Array[Transform3D] = []
-	for _f in range(85):
+	for _f in range(36):
 		var fz := rng.randf_range(-168.0, 88.0)
 		var fside := -1.0 if rng.randf() < 0.5 else 1.0
 		var fx := _road_x(fz) + fside * rng.randf_range(8.8, 26.0)
 		var fgy := ground_height(fx, fz) - 0.16
 		var fsc := rng.randf_range(0.85, 1.75)
 		fern_xfs.append(Transform3D(Basis(Vector3.UP, rng.randf_range(0, TAU)).scaled(Vector3.ONE * fsc), Vector3(fx, fgy, fz)))
-	_build_mm_from_scene("res://assets/fern_02/fern_02_1k.gltf", fern_xfs, 1.05, false, 110.0, true, true)
+	_build_mm_from_scene("res://assets/fern_02/fern_02_1k.gltf", fern_xfs, 1.05, false, 95.0, true, true)
 
 func _build_potholes_and_puddles() -> void:
 	pothole_positions.clear()
@@ -541,16 +682,21 @@ func _build_potholes_and_puddles() -> void:
 		add_child(wm)
 		pothole_water_meshes.append(wm)
 
-func _place_real_building(glb_path: String, base_pos: Vector3, target_h: float, yaw: float, tint: Color = Color(1, 1, 1), register_solid: bool = true) -> void:
+func _place_real_building(glb_path: String, base_pos: Vector3, target_h: float, yaw: float, tint: Color = Color(1, 1, 1), role: String = "downtown_mid", min_h: float = 12.0, max_h: float = 24.0, register_solid: bool = true) -> void:
 	var entries := _extract_mesh_entries(glb_path, true, false)
 	if entries.is_empty():
 		return
+	var gy := ground_height(base_pos.x, base_pos.z)
 	var src_h := float(entries[0]["src_height"])
 	var sc := target_h / maxf(src_h, 0.01)
 	var root := Node3D.new()
-	root.position = base_pos
+	root.name = glb_path.get_file().get_basename()
+	root.position = Vector3(base_pos.x, gy, base_pos.z)
 	root.rotation.y = yaw
 	root.scale = Vector3.ONE * sc
+	root.set_meta("building_role", role)
+	root.set_meta("expected_min_h", min_h)
+	root.set_meta("expected_max_h", max_h)
 	var b_aabb := AABB()
 	var first_b := true
 	for ent in entries:
@@ -559,7 +705,6 @@ func _place_real_building(glb_path: String, base_pos: Vector3, target_h: float, 
 		mi.transform = ent["xf"]
 		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 		mi.visibility_range_end = 420.0
-		# Paint/upgrade PBR materials so glass reflects the sky & concrete looks grounded!
 		if mi.mesh != null:
 			for s in range(mi.mesh.get_surface_count()):
 				var mat: Material = mi.get_active_material(s)
@@ -567,7 +712,6 @@ func _place_real_building(glb_path: String, base_pos: Vector3, target_h: float, 
 					var dup := (mat as StandardMaterial3D).duplicate() as StandardMaterial3D
 					var mname := dup.resource_name.to_lower()
 					if dup.albedo_texture == null:
-						# Unpainted material -> give rich architectural glass / concrete PBR!
 						if mname.contains("green") or mname.contains("glass") or mname.contains("coloor"):
 							dup.albedo_color = Color(0.14, 0.24, 0.34).lerp(tint, 0.25)
 							dup.metallic = 0.85
@@ -589,12 +733,22 @@ func _place_real_building(glb_path: String, base_pos: Vector3, target_h: float, 
 		first_b = false
 		root.add_child(mi)
 	add_child(root)
+	# Snap local bottom EXACTLY onto terrain ground_height(x, z) without requiring is_inside_tree()!
+	if not first_b:
+		var root_min_y := 1e9
+		for ch in root.get_children():
+			if ch is MeshInstance3D:
+				var mi := ch as MeshInstance3D
+				var wb: AABB = (root.transform * mi.transform) * mi.get_aabb()
+				root_min_y = minf(root_min_y, wb.position.y)
+		if root_min_y < 1e8:
+			root.position.y += (gy - root_min_y)
 	if register_solid and not first_b:
 		var wx := b_aabb.size.x * sc
 		var wz := b_aabb.size.z * sc
 		var half_x := absf(cos(yaw)) * wx * 0.5 + absf(sin(yaw)) * wz * 0.5
 		var half_z := absf(sin(yaw)) * wx * 0.5 + absf(cos(yaw)) * wz * 0.5
-		solid_boxes.append(AABB(base_pos - Vector3(half_x * 0.85, 0.0, half_z * 0.85), Vector3(half_x * 1.7, target_h, half_z * 1.7)))
+		solid_boxes.append(AABB(root.position - Vector3(half_x * 0.85, 0.0, half_z * 0.85), Vector3(half_x * 1.7, target_h, half_z * 1.7)))
 
 func _build_city_and_enterable_lobbies() -> void:
 	solid_boxes.clear()
@@ -602,32 +756,31 @@ func _build_city_and_enterable_lobbies() -> void:
 	lamp_lights.clear()
 	lobby_lights.clear()
 
-	# OUTSKIRTS (z = 70..108): Real high-poly textured residential houses & shophouses (ZERO cubes!)
-	_place_real_building("res://assets/buildings/residential-building.glb", Vector3(-19.5, 0.0, 76.0), 11.5, PI * 0.5, Color(0.95, 0.92, 0.88))
-	_place_real_building("res://assets/buildings/asian-shophouse-row.glb", Vector3(19.5, 0.0, 78.0), 11.0, -PI * 0.5, Color(0.94, 0.90, 0.86))
-	_place_real_building("res://assets/buildings/courthouse-building.glb", Vector3(-21.0, 0.0, 98.0), 14.5, PI * 0.5, Color(0.96, 0.94, 0.90))
-	_place_real_building("res://assets/buildings/italian-renaissance-palazzo.glb", Vector3(21.0, 0.0, 98.0), 15.5, -PI * 0.5, Color(0.95, 0.90, 0.84))
+	# OUTSKIRTS (z = 70..108): Scaled accurately to 1.78m player & 1.28m car (~3.4m per story!)
+	_place_real_building("res://assets/buildings/residential-building.glb", Vector3(-20.5, 0.0, 76.0), 11.2, PI * 0.5, Color(0.95, 0.92, 0.88), "outskirts_small", 7.0, 12.5)
+	_place_real_building("res://assets/buildings/asian-shophouse-row.glb", Vector3(20.5, 0.0, 78.0), 8.2, -PI * 0.5, Color(0.94, 0.90, 0.86), "outskirts_small", 7.0, 12.5)
+	_place_real_building("res://assets/buildings/courthouse-building.glb", Vector3(-22.0, 0.0, 98.0), 13.8, PI * 0.5, Color(0.96, 0.94, 0.90), "outskirts_mid", 12.5, 16.5)
+	_place_real_building("res://assets/buildings/italian-renaissance-palazzo.glb", Vector3(22.0, 0.0, 98.0), 14.2, -PI * 0.5, Color(0.95, 0.90, 0.84), "outskirts_mid", 12.5, 16.5)
 
-	# DOWNTOWN (z = 118..210): REAL GTA 5-GRADE high-poly commercial blocks + 229,289-tri Skyscrapers!
-	# Front row flanking main boulevard (leaving 3 wide-open sidewalk courtyards/enterable lobby arches!)
-	_place_real_building("res://assets/buildings/city-block-corner-building.glb", Vector3(22.0, 0.0, 128.0), 22.0, -PI * 0.5, Color(0.92, 0.94, 0.98))
-	_place_real_building("res://assets/buildings/victorian-commercial-building.glb", Vector3(-22.5, 0.0, 166.0), 24.0, PI * 0.5, Color(0.94, 0.92, 0.88))
-	_place_real_building("res://assets/buildings/city-block-corner-building.glb", Vector3(22.0, 0.0, 196.0), 23.0, -PI * 0.5, Color(0.90, 0.94, 1.0))
+	# DOWNTOWN (z = 118..210): Mid-rise 4.5-5 story blocks (18.5-19.5m) flanking wide boulevard!
+	_place_real_building("res://assets/buildings/city-block-corner-building.glb", Vector3(22.5, 0.0, 128.0), 19.5, -PI * 0.5, Color(0.92, 0.94, 0.98), "downtown_mid", 16.0, 23.0)
+	_place_real_building("res://assets/buildings/victorian-commercial-building.glb", Vector3(-22.5, 0.0, 166.0), 18.5, PI * 0.5, Color(0.94, 0.92, 0.88), "downtown_mid", 16.0, 23.0)
+	_place_real_building("res://assets/buildings/city-block-corner-building.glb", Vector3(22.5, 0.0, 196.0), 19.5, -PI * 0.5, Color(0.90, 0.94, 1.0), "downtown_mid", 16.0, 23.0)
 
 	# 3 Enterable Hollow Ground-Floor Lobbies (keep open marble doorway + real skyscraper shaft above!)
 	var enterable_specs := [
-		{"pos": Vector3(-21.0, 0.0, 138.0), "side": -1.0, "h": 58.0, "col": Color(0.28, 0.31, 0.36)},
-		{"pos": Vector3(21.0, 0.0, 166.0), "side": 1.0, "h": 72.0, "col": Color(0.32, 0.33, 0.38)},
-		{"pos": Vector3(-21.0, 0.0, 194.0), "side": -1.0, "h": 64.0, "col": Color(0.24, 0.28, 0.34)},
+		{"pos": Vector3(-21.0, 0.0, 138.0), "side": -1.0, "h": 56.0, "col": Color(0.28, 0.31, 0.36)},
+		{"pos": Vector3(21.0, 0.0, 166.0), "side": 1.0, "h": 68.0, "col": Color(0.32, 0.33, 0.38)},
+		{"pos": Vector3(-21.0, 0.0, 194.0), "side": -1.0, "h": 60.0, "col": Color(0.24, 0.28, 0.34)},
 	]
 	for spec in enterable_specs:
 		_build_enterable_skyscraper(spec["pos"], float(spec["side"]), float(spec["h"]), spec["col"], 0.42)
 
-	# MASSIVE 229,289-TRI REAL HIGH-POLY SKYSCRAPERS framing the Downtown skyline!
-	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(-52.0, 0.0, 144.0), 82.0, 0.0, Color(0.76, 0.86, 0.98))
-	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(52.0, 0.0, 148.0), 96.0, PI * 0.5, Color(0.84, 0.88, 0.94))
-	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(-54.0, 0.0, 184.0), 74.0, PI, Color(0.78, 0.84, 0.92))
-	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(54.0, 0.0, 188.0), 88.0, -PI * 0.5, Color(0.80, 0.88, 0.96))
+	# High-rise glass skyscrapers (68-86m = ~20-25 stories vs 1.78m player!) framing Downtown skyline
+	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(-52.0, 0.0, 144.0), 74.0, 0.0, Color(0.76, 0.86, 0.98), "downtown_tower", 48.0, 92.0)
+	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(52.0, 0.0, 148.0), 86.0, PI * 0.5, Color(0.84, 0.88, 0.94), "downtown_tower", 48.0, 92.0)
+	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(-54.0, 0.0, 184.0), 68.0, PI, Color(0.78, 0.84, 0.92), "downtown_tower", 48.0, 92.0)
+	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(54.0, 0.0, 188.0), 78.0, -PI * 0.5, Color(0.80, 0.88, 0.96), "downtown_tower", 48.0, 92.0)
 
 	# Unified city streetlights along the avenue (spaced cleanly clear of all 3 lobby doorways!)
 	var pole_m := CylinderMesh.new(); pole_m.top_radius = 0.06; pole_m.bottom_radius = 0.09; pole_m.height = 5.4
@@ -728,19 +881,21 @@ func _build_sea_and_shore() -> void:
 	sea.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(sea)
 
-	# Real photoscanned CC0 Coastal Rocks flanking the Beach shoreline cleanly (679k tris, centered XZ!)
+	# Real photoscanned CC0 Coastal Rock Cliffs flanking the Beach shoreline cleanly (20k tris each, crisp & fast!)
 	var cr_xfs: Array[Transform3D] = [
 		Transform3D(Basis(Vector3.UP, 0.4).scaled(Vector3(1.1, 0.9, 1.1)), Vector3(-42.0, -2.0, SHORE_Z - 2.0)),
 		Transform3D(Basis(Vector3.UP, 2.1).scaled(Vector3(1.2, 1.0, 1.1)), Vector3(42.0, -2.0, SHORE_Z - 2.0)),
 	]
-	_build_mm_from_scene("res://assets/coast_rocks_01/coast_rocks_01_1k.gltf", cr_xfs, 3.6, true, 240.0, true, true)
+	_build_mm_from_scene("res://assets/rock_face_01/rock_face_01_1k.gltf", cr_xfs, 4.2, false, 240.0, true, true)
 
-	# Real photoscanned CC0 Fire Hydrants along Downtown sidewalks (86k tris!)
-	var hy_xfs: Array[Transform3D] = []
-	for hz in [126.0, 152.0, 180.0, 204.0]:
-		hy_xfs.append(Transform3D(Basis(Vector3.UP, 0.0), Vector3(-7.6, 0.14, hz)))
-		hy_xfs.append(Transform3D(Basis(Vector3.UP, PI), Vector3(7.6, 0.14, hz + 8.0)))
-	_build_mm_from_scene("res://assets/fire_hydrant/fire_hydrant_1k.gltf", hy_xfs, 0.88, true, 160.0, true, true)
+	# Real photoscanned CC0 Fire Hydrants along Downtown sidewalks (4 key spots, shadows off for crisp FPS!)
+	var hy_xfs: Array[Transform3D] = [
+		Transform3D(Basis(Vector3.UP, 0.0), Vector3(-7.6, 0.14, 126.0)),
+		Transform3D(Basis(Vector3.UP, PI), Vector3(7.6, 0.14, 152.0)),
+		Transform3D(Basis(Vector3.UP, 0.0), Vector3(-7.6, 0.14, 180.0)),
+		Transform3D(Basis(Vector3.UP, PI), Vector3(7.6, 0.14, 204.0)),
+	]
+	_build_mm_from_scene("res://assets/fire_hydrant/fire_hydrant_1k.gltf", hy_xfs, 0.88, false, 120.0, true, true)
 
 func _add_mm(mesh: Mesh, xfs: Array[Transform3D], cols: Array[Color], shadow: bool, vis_end: float) -> void:
 	if xfs.is_empty(): return
@@ -921,6 +1076,10 @@ func tick_ripples(dt: float) -> void:
 			nd.basis = Basis(sap["fall_axis"] as Vector3, ang) * Basis.IDENTITY.scaled(nd.scale)
 		if float(sap["fall_t"]) >= 1.0:
 			_falling_saplings.remove_at(i)
+
+func set_camera(cam: Camera3D) -> void:
+	if terrain_node != null and cam != null:
+		terrain_node.call("set_camera", cam)
 
 func update_world_lighting(daylight: float, wetness: float, puddle_lv: float, night_lights: float) -> void:
 	for mat in facade_mats:

@@ -180,6 +180,8 @@ func _ready() -> void:
 	world=WorldScript.new()
 	add_child(world)
 	world.load_world()
+	if world.has_method("set_camera"):
+		world.set_camera(camera)
 	setup_car()
 	decal_pool = DecalPool.new()
 	add_child(decal_pool)
@@ -1941,10 +1943,7 @@ func _physics_process(dt:float) -> void:
 			offroad_dust.emitting = (surface_id != "asphalt" and surface_id != "concrete" and surface_id != "water") and absf(speed) > 3.5 and (not destroyed)
 		var target_ground_y: float = 0.0
 		var target_normal := Vector3.UP
-		if on_town_road:
-			target_ground_y = float(world.ground_height(car_pos.x, car_pos.z)) + 0.08
-			target_normal = Vector3.UP
-		elif surface_id == "asphalt":
+		if surface_id == "asphalt" or surface_id == "sand":
 			var surf := sample_road_surface_jolt(car_pos, near.pos)
 			target_ground_y = float(surf["y"]) + 0.06
 			target_normal = surf["normal"] as Vector3
