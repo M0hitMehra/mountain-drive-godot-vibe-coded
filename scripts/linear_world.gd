@@ -330,136 +330,179 @@ func _build_mountain_backdrop() -> void:
 	bar.position = Vector3(_road_x(MOUNTAIN_END_Z), _road_y(MOUNTAIN_END_Z) + 0.5, MOUNTAIN_END_Z - 1.5)
 	add_child(bar)
 
+func _extract_mesh_entries(scene_path: String, center_xz: bool = false, single_mesh_only: bool = false) -> Array:
+	var out: Array = []
+	if not ResourceLoader.exists(scene_path):
+		return out
+	var packed := load(scene_path) as PackedScene
+	if packed == null:
+		return out
+	var inst := packed.instantiate() as Node3D
+	if inst == null:
+		return out
+	var min_y := 1e9
+	var max_y := -1e9
+	var sum_cx := 0.0
+	var sum_cz := 0.0
+	var cnt := 0
+	var found := false
+	var stack := [[inst, Transform3D.IDENTITY]]
+	var raw_meshes: Array = []
+	while stack.size() > 0:
+		var it: Array = stack.pop_back()
+		var nd: Node = it[0]
+		var xf: Transform3D = it[1]
+		var cur: Transform3D = xf * (nd as Node3D).transform if nd is Node3D else xf
+		if nd is MeshInstance3D and (nd as MeshInstance3D).mesh != null:
+			var mi := nd as MeshInstance3D
+			var b: AABB = cur * mi.get_aabb()
+			min_y = b.position.y if not found else minf(min_y, b.position.y)
+			max_y = b.end.y if not found else maxf(max_y, b.end.y)
+			sum_cx += b.get_center().x
+			sum_cz += b.get_center().z
+			cnt += 1
+			found = true
+			raw_meshes.append({"mesh": mi.mesh, "xf": cur, "aabb": b})
+		for ch in nd.get_children():
+			stack.append([ch, cur])
+	if single_mesh_only and raw_meshes.size() > 1:
+		# Pick ONLY the single largest sub-mesh and center its exact local origin!
+		var best = raw_meshes[0]
+		for rm in raw_meshes:
+			if (rm["aabb"] as AABB).get_volume() > (best["aabb"] as AABB).get_volume():
+				best = rm
+		raw_meshes = [best]
+		var bb: AABB = best["aabb"]
+		min_y = bb.position.y
+		max_y = bb.end.y
+		sum_cx = bb.get_center().x
+		sum_cz = bb.get_center().z
+		cnt = 1
+	var avg_cx := (sum_cx / float(cnt)) if (center_xz and cnt > 0) else 0.0
+	var avg_cz := (sum_cz / float(cnt)) if (center_xz and cnt > 0) else 0.0
+	var height := maxf(max_y - min_y, 0.01)
+	for rm in raw_meshes:
+		var adj: Transform3D = rm["xf"]
+		adj.origin -= Vector3(avg_cx, min_y, avg_cz)
+		out.append({"mesh": rm["mesh"], "xf": adj, "src_height": height})
+	inst.free()
+	return out
+
+func _build_mm_from_scene(scene_path: String, placements: Array[Transform3D], target_h: float, cast_sh: bool, vis_end: float, center_xz: bool = false, single_mesh_only: bool = false) -> void:
+	if placements.is_empty():
+		return
+	var entries := _extract_mesh_entries(scene_path, center_xz, single_mesh_only)
+	if entries.is_empty():
+		return
+	var src_h := float(entries[0]["src_height"])
+	var norm_s := target_h / maxf(src_h, 0.01)
+	var norm_b := Basis.IDENTITY.scaled(Vector3.ONE * norm_s)
+	for ent in entries:
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.mesh = ent["mesh"]
+		mm.instance_count = placements.size()
+		var local_xf: Transform3D = ent["xf"]
+		var adj_local := Transform3D(norm_b * local_xf.basis, norm_b * local_xf.origin)
+		for i in range(placements.size()):
+			mm.set_instance_transform(i, placements[i] * adj_local)
+		var mmi := MultiMeshInstance3D.new()
+		mmi.multimesh = mm
+		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if cast_sh else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mmi.visibility_range_end = vis_end
+		add_child(mmi)
+
 func _build_jungle_and_saplings() -> void:
 	_tree_grid.clear()
 	_saplings.clear()
 	_falling_saplings.clear()
 
-	# Varied trunk & foliage materials
-	var bark_dark := StandardMaterial3D.new()
-	bark_dark.albedo_color = Color(0.28, 0.20, 0.14); bark_dark.roughness = 0.94
-	var bark_birch := StandardMaterial3D.new()
-	bark_birch.albedo_color = Color(0.74, 0.70, 0.64); bark_birch.roughness = 0.90
-	var pine_mat := StandardMaterial3D.new()
-	pine_mat.albedo_texture = _frond_tex
-	pine_mat.albedo_color = Color(0.18, 0.38, 0.17)
-	pine_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
-	pine_mat.alpha_scissor_threshold = 0.35
-	pine_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-	pine_mat.roughness = 0.90
-	var leaf_mat := StandardMaterial3D.new()
-	leaf_mat.albedo_texture = _frond_tex
-	leaf_mat.vertex_color_use_as_albedo = true
-	leaf_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
-	leaf_mat.alpha_scissor_threshold = 0.34
-	leaf_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-	leaf_mat.roughness = 0.88
-
-	var tall_trunk := CylinderMesh.new(); tall_trunk.top_radius = 0.18; tall_trunk.bottom_radius = 0.42; tall_trunk.height = 10.5; tall_trunk.radial_segments = 6; tall_trunk.material = bark_dark
-	var pine_crown := CylinderMesh.new(); pine_crown.top_radius = 0.15; pine_crown.bottom_radius = 3.2; pine_crown.height = 11.0; pine_crown.radial_segments = 7; pine_crown.material = pine_mat
-	var birch_trunk := CylinderMesh.new(); birch_trunk.top_radius = 0.13; birch_trunk.bottom_radius = 0.24; birch_trunk.height = 6.8; birch_trunk.radial_segments = 6; birch_trunk.material = bark_birch
-
-	var st_c := SurfaceTool.new()
-	st_c.begin(Mesh.PRIMITIVE_TRIANGLES)
-	for k in range(5):
-		var yaw := float(k) * (PI / 5.0)
-		var sv := Vector3(cos(yaw), 0.0, sin(yaw)) * 2.4
-		var up := Vector3(0.0, 2.2, 0.0)
-		st_c.set_normal(Vector3.UP); st_c.set_uv(Vector2(0, 0)); st_c.add_vertex(-sv - up * 0.7)
-		st_c.set_normal(Vector3.UP); st_c.set_uv(Vector2(1, 0)); st_c.add_vertex(sv - up * 0.7)
-		st_c.set_normal(Vector3.UP); st_c.set_uv(Vector2(0, 1)); st_c.add_vertex(-sv + up)
-		st_c.set_normal(Vector3.UP); st_c.set_uv(Vector2(1, 0)); st_c.add_vertex(sv - up * 0.7)
-		st_c.set_normal(Vector3.UP); st_c.set_uv(Vector2(1, 1)); st_c.add_vertex(sv + up)
-		st_c.set_normal(Vector3.UP); st_c.set_uv(Vector2(0, 1)); st_c.add_vertex(-sv + up)
-	var birch_crown := st_c.commit(); birch_crown.surface_set_material(0, leaf_mat)
-
-	var pine_tx: Array[Transform3D] = []
-	var pine_cx: Array[Transform3D] = []
-	var birch_tx: Array[Transform3D] = []
-	var birch_cx: Array[Transform3D] = []
-	var birch_cols: Array[Color] = []
-	var leaf_pal := [Color(0.26, 0.52, 0.18), Color(0.42, 0.60, 0.20), Color(0.76, 0.58, 0.18), Color(0.68, 0.42, 0.16)]
-
+	# REAL HIGH-POLY PHOTOSCANNED CC0 fir_hero.glb (163,627 tris, centered XZ so ZERO trees hit the road!)
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 2029
-
-	# Dense jungle lining BOTH sides from z = -175 to z = +105 (thinning naturally past +55 into Outskirts!)
-	for _i in range(440):
-		var z := rng.randf_range(-175.0, 108.0)
-		var out_fade := 1.0 if z < 55.0 else lerpf(1.0, 0.18, (z - 55.0) / 53.0)
+	var fir_xfs: Array[Transform3D] = []
+	for _i in range(92):
+		var z := rng.randf_range(-176.0, 102.0)
+		var out_fade := 1.0 if z < 55.0 else lerpf(1.0, 0.20, (z - 55.0) / 47.0)
 		if rng.randf() > out_fade:
 			continue
 		var side := -1.0 if rng.randf() < 0.5 else 1.0
-		var rx := _road_x(z)
-		var x := rx + side * rng.randf_range(9.2, 82.0)
-		var gy := ground_height(x, z)
-		var thick := rng.randf_range(0.68, 1.48)
-		var height_sc := rng.randf_range(0.65, 1.65)
-		if rng.randf() < 0.58:
-			pine_tx.append(Transform3D(Basis(Vector3.UP, rng.randf_range(0, TAU)).scaled(Vector3(thick, height_sc, thick)), Vector3(x, gy + 4.8 * height_sc, z)))
-			pine_cx.append(Transform3D(Basis(Vector3.UP, rng.randf_range(0, TAU)).scaled(Vector3(height_sc * 0.92, height_sc, height_sc * 0.92)), Vector3(x, gy + 7.2 * height_sc, z)))
-			_register_tree(x, z, 0.48 * thick)
-		else:
-			birch_tx.append(Transform3D(Basis(Vector3.UP, rng.randf_range(0, TAU)).scaled(Vector3(thick, height_sc, thick)), Vector3(x, gy + 3.0 * height_sc, z)))
-			birch_cx.append(Transform3D(Basis(Vector3.UP, rng.randf_range(0, TAU)).scaled(Vector3(height_sc, height_sc * 0.9, height_sc)), Vector3(x, gy + 6.4 * height_sc, z)))
-			birch_cols.append(leaf_pal[rng.randi() % leaf_pal.size()])
-			_register_tree(x, z, 0.36 * thick)
+		var x := _road_x(z) + side * rng.randf_range(12.2, 56.0)
+		var gy := ground_height(x, z) - 0.55
+		var thick := rng.randf_range(0.85, 1.38)
+		var h_sc := rng.randf_range(0.75, 1.45)
+		var b := Basis(Vector3.UP, rng.randf_range(0, TAU)).scaled(Vector3(thick, h_sc, thick))
+		fir_xfs.append(Transform3D(b, Vector3(x, gy, z)))
+		_register_tree(x, z, 0.48 * thick)
+	_build_mm_from_scene("res://assets/fir_hero.glb", fir_xfs, 15.5, true, 210.0, true, false)
 
-	_add_mm(tall_trunk, pine_tx, [], true, 220.0)
-	_add_mm(pine_crown, pine_cx, [], true, 250.0)
-	_add_mm(birch_trunk, birch_tx, [], true, 190.0)
-	_add_mm(birch_crown, birch_cx, birch_cols, true, 210.0)
+	# REAL HIGH-POLY PHOTOSCANNED CC0 mossy boulders (single centered boulder per placement, planted -0.65m deep!)
+	var rock_xfs: Array[Transform3D] = []
+	for _r in range(18):
+		var rz := rng.randf_range(-168.0, 62.0)
+		var rside := -1.0 if rng.randf() < 0.5 else 1.0
+		var rx := _road_x(rz) + rside * rng.randf_range(10.8, 26.0)
+		var rgy := ground_height(rx, rz) - 0.65
+		var rsc := rng.randf_range(0.75, 1.35)
+		rock_xfs.append(Transform3D(Basis(Vector3.UP, rng.randf_range(0, TAU)).scaled(Vector3.ONE * rsc), Vector3(rx, rgy, rz)))
+	_build_mm_from_scene("res://assets/rock_moss_set_01/rock_moss_set_01_1k.gltf", rock_xfs, 2.2, true, 165.0, true, true)
 
-	# 36 DESTRUCTIBLE thin saplings right along the road shoulders — they SNAP & FALL OVER on car impact!
-	var sap_bark := StandardMaterial3D.new(); sap_bark.albedo_color = Color(0.46, 0.36, 0.22); sap_bark.roughness = 0.92
-	var sap_trunk_m := CylinderMesh.new(); sap_trunk_m.top_radius = 0.05; sap_trunk_m.bottom_radius = 0.11; sap_trunk_m.height = 4.2; sap_trunk_m.radial_segments = 5; sap_trunk_m.material = sap_bark
-	var sap_top_m: Mesh = birch_crown
-	for s_i in range(36):
-		var z := rng.randf_range(-155.0, 52.0)
-		var side := -1.0 if s_i % 2 == 0 else 1.0
-		var x := _road_x(z) + side * rng.randf_range(7.8, 12.2)
-		var gy := ground_height(x, z)
-		var sc := rng.randf_range(0.75, 1.15)
-		var pivot := Node3D.new()
-		pivot.position = Vector3(x, gy, z)
-		pivot.scale = Vector3.ONE * sc
-		var tr_mi := MeshInstance3D.new(); tr_mi.mesh = sap_trunk_m; tr_mi.position = Vector3(0, 2.0, 0); tr_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON; pivot.add_child(tr_mi)
-		var tp_mi := MeshInstance3D.new(); tp_mi.mesh = sap_top_m; tp_mi.position = Vector3(0, 3.8, 0); tp_mi.scale = Vector3.ONE * 0.55; tp_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON; pivot.add_child(tp_mi)
-		add_child(pivot)
-		_saplings.append({"node": pivot, "x": x, "z": z, "r": 0.28 * sc, "fallen": false, "fall_t": 0.0, "fall_axis": Vector3.RIGHT})
+	# 16 DESTRUCTIBLE real photoscanned young fir saplings strictly along the OUTER road shoulders!
+	var sap_entries := _extract_mesh_entries("res://assets/fir_hero.glb", true, false)
+	if not sap_entries.is_empty():
+		var src_h := float(sap_entries[0]["src_height"])
+		for s_i in range(16):
+			var z := rng.randf_range(-155.0, 50.0)
+			var side := -1.0 if s_i % 2 == 0 else 1.0
+			var x := _road_x(z) + side * rng.randf_range(9.4, 12.6)
+			var gy := ground_height(x, z) - 0.35
+			var target_sap_h := rng.randf_range(4.4, 6.2)
+			var sc := target_sap_h / maxf(src_h, 0.01)
+			var pivot := Node3D.new()
+			pivot.position = Vector3(x, gy, z)
+			pivot.scale = Vector3(sc * 0.78, sc, sc * 0.78)
+			for ent in sap_entries:
+				var mi := MeshInstance3D.new()
+				mi.mesh = ent["mesh"]
+				mi.transform = ent["xf"]
+				mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+				mi.visibility_range_end = 150.0
+				pivot.add_child(mi)
+			add_child(pivot)
+			_saplings.append({"node": pivot, "x": x, "z": z, "r": 0.28, "fallen": false, "fall_t": 0.0, "fall_axis": Vector3.RIGHT})
+
+	# Real photoscanned Mountain End-of-Road Concrete Barriers (60,928 tris!)
+	var bar_xfs: Array[Transform3D] = []
+	for bi in range(-2, 3):
+		var bx := _road_x(MOUNTAIN_END_Z) + float(bi) * 2.6
+		var by := _road_y(MOUNTAIN_END_Z)
+		bar_xfs.append(Transform3D(Basis.IDENTITY, Vector3(bx, by, MOUNTAIN_END_Z - 1.2)))
+	_build_mm_from_scene("res://assets/concrete_road_barrier/concrete_road_barrier_1k.gltf", bar_xfs, 1.15, true, 220.0, true, false)
 
 func _build_varied_grass() -> void:
-	# Multi-height & multi-thickness wild grass blade tufts (crossed tapered blades, NEVER square quads!)
-	var g_mat := StandardMaterial3D.new()
-	g_mat.vertex_color_use_as_albedo = true
-	g_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-	g_mat.roughness = 0.88
-	var st_g := SurfaceTool.new()
-	st_g.begin(Mesh.PRIMITIVE_TRIANGLES)
-	for bk in range(3):
-		var byaw := float(bk) * (PI / 3.0)
-		var bs := Vector3(cos(byaw), 0.0, sin(byaw)) * 0.24
-		var b_off := Vector3(sin(byaw), 0.0, -cos(byaw)) * 0.08
-		st_g.set_normal(Vector3.UP)
-		st_g.add_vertex(-bs); st_g.add_vertex(bs); st_g.add_vertex(b_off + Vector3.UP * 0.82)
-	var g_mesh := st_g.commit()
-	g_mesh.surface_set_material(0, g_mat)
-	var xfs: Array[Transform3D] = []
-	var cols: Array[Color] = []
+	# REAL HIGH-POLY PHOTOSCANNED CC0 grass_medium_01 + fern_02 (centered XZ, strictly off asphalt!)
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 3030
-	var g_pal := [Color(0.20, 0.44, 0.14), Color(0.32, 0.54, 0.18), Color(0.42, 0.56, 0.20), Color(0.16, 0.36, 0.12)]
-	for _k in range(950):
-		var z := rng.randf_range(-170.0, 106.0)
+	var grass_xfs: Array[Transform3D] = []
+	for _k in range(130):
+		var z := rng.randf_range(-168.0, 96.0)
 		var side := -1.0 if rng.randf() < 0.5 else 1.0
-		var x := _road_x(z) + side * rng.randf_range(7.0, 34.0)
-		var gy := ground_height(x, z)
-		var w_sc := rng.randf_range(0.55, 1.85) # varied thickness
-		var h_sc := rng.randf_range(0.45, 2.15) # varied height
-		var b := Basis(Vector3.UP, rng.randf_range(0, TAU)).scaled(Vector3(w_sc, h_sc, w_sc))
-		xfs.append(Transform3D(b, Vector3(x, gy - 0.04, z)))
-		cols.append(g_pal[rng.randi() % g_pal.size()])
-	_add_mm(g_mesh, xfs, cols, false, 110.0)
+		var x := _road_x(z) + side * rng.randf_range(8.2, 22.0)
+		var gy := ground_height(x, z) - 0.14
+		var w_sc := rng.randf_range(0.85, 1.65)
+		var h_sc := rng.randf_range(0.75, 1.85)
+		grass_xfs.append(Transform3D(Basis(Vector3.UP, rng.randf_range(0, TAU)).scaled(Vector3(w_sc, h_sc, w_sc)), Vector3(x, gy, z)))
+	_build_mm_from_scene("res://assets/grass_medium_01/grass_medium_01_1k.gltf", grass_xfs, 0.72, false, 95.0, true, true)
+
+	var fern_xfs: Array[Transform3D] = []
+	for _f in range(85):
+		var fz := rng.randf_range(-168.0, 88.0)
+		var fside := -1.0 if rng.randf() < 0.5 else 1.0
+		var fx := _road_x(fz) + fside * rng.randf_range(8.8, 26.0)
+		var fgy := ground_height(fx, fz) - 0.16
+		var fsc := rng.randf_range(0.85, 1.75)
+		fern_xfs.append(Transform3D(Basis(Vector3.UP, rng.randf_range(0, TAU)).scaled(Vector3.ONE * fsc), Vector3(fx, fgy, fz)))
+	_build_mm_from_scene("res://assets/fern_02/fern_02_1k.gltf", fern_xfs, 1.05, false, 110.0, true, true)
 
 func _build_potholes_and_puddles() -> void:
 	pothole_positions.clear()
@@ -654,6 +697,20 @@ func _build_sea_and_shore() -> void:
 	sea.position = Vector3(0.0, -1.65, SHORE_Z + 105.0)
 	sea.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(sea)
+
+	# Real photoscanned CC0 Coastal Rocks flanking the Beach shoreline cleanly (679k tris, centered XZ!)
+	var cr_xfs: Array[Transform3D] = [
+		Transform3D(Basis(Vector3.UP, 0.4).scaled(Vector3(1.1, 0.9, 1.1)), Vector3(-42.0, -2.0, SHORE_Z - 2.0)),
+		Transform3D(Basis(Vector3.UP, 2.1).scaled(Vector3(1.2, 1.0, 1.1)), Vector3(42.0, -2.0, SHORE_Z - 2.0)),
+	]
+	_build_mm_from_scene("res://assets/coast_rocks_01/coast_rocks_01_1k.gltf", cr_xfs, 3.6, true, 240.0, true, true)
+
+	# Real photoscanned CC0 Fire Hydrants along Downtown sidewalks (86k tris!)
+	var hy_xfs: Array[Transform3D] = []
+	for hz in [126.0, 152.0, 180.0, 204.0]:
+		hy_xfs.append(Transform3D(Basis(Vector3.UP, 0.0), Vector3(-7.6, 0.14, hz)))
+		hy_xfs.append(Transform3D(Basis(Vector3.UP, PI), Vector3(7.6, 0.14, hz + 8.0)))
+	_build_mm_from_scene("res://assets/fire_hydrant/fire_hydrant_1k.gltf", hy_xfs, 0.88, true, 160.0, true, false)
 
 func _add_mm(mesh: Mesh, xfs: Array[Transform3D], cols: Array[Color], shadow: bool, vis_end: float) -> void:
 	if xfs.is_empty(): return

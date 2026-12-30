@@ -61,6 +61,8 @@ var body_pitch := 0.0
 var body_roll := 0.0
 var susp_y := 0.0
 var susp_vel := 0.0
+var car_vel_y := 0.0
+var car_airborne := false
 var susp_corners: PackedFloat32Array = PackedFloat32Array([0.0, 0.0, 0.0, 0.0]) # FL, FR, RL, RR
 var susp_corner_vels: PackedFloat32Array = PackedFloat32Array([0.0, 0.0, 0.0, 0.0])
 var boids_flock: BoidsFlock
@@ -1305,6 +1307,8 @@ func reset_car_to_road(target_dist: float) -> void:
 	body_roll = 0.0
 	susp_y = 0.0
 	susp_vel = 0.0
+	car_vel_y = 0.0
+	car_airborne = false
 	car_ground_normal = Vector3.UP
 	cam_yaw = car_yaw
 	cam_orbit_yaw = 0.0
@@ -1947,8 +1951,42 @@ func _physics_process(dt:float) -> void:
 		else:
 			target_ground_y = float(world.ground_height(car_pos.x, car_pos.z)) + (0.11 if surface_name == "Dirt Trail" else 0.08)
 			target_normal = world.ground_normal_at(car_pos.x, car_pos.z)
-		car_pos.y = lerpf(car_pos.y, target_ground_y, minf(1.0, dt * 24.0)) if absf(car_pos.y - target_ground_y) < 1.8 else target_ground_y
-		car_ground_normal = car_ground_normal.lerp(target_normal, minf(1.0, dt * 12.0)).normalized()
+		# REAL vertical gravity & airborne landing physics (NO longer glued to target_ground_y!)
+		if car_pos.y > target_ground_y + 0.06 or car_vel_y > 0.15:
+			car_airborne = true
+			car_vel_y -= 9.81 * 1.65 * dt
+			car_pos.y += car_vel_y * dt
+			if car_pos.y <= target_ground_y:
+				var impact_vy := absf(car_vel_y)
+				car_pos.y = target_ground_y
+				car_vel_y = 0.0
+				car_airborne = false
+				if impact_vy > 1.2:
+					# Real landing compression across all 4 suspension corners + subtle camera thud!
+					var squat := clampf(impact_vy * 0.35, 0.15, 1.45)
+					for ci in range(4):
+						susp_corner_vels[ci] -= squat * 2.2
+					cam_shake = clampf(cam_shake + impact_vy * 0.03, 0.0, 0.65)
+		else:
+			car_airborne = false
+			var prev_gy := car_pos.y
+			var step_gy := lerpf(car_pos.y, target_ground_y, minf(1.0, dt * 16.0))
+			# Launch gently into the air when cresting a sharp hill at speed!
+			if (target_ground_y - prev_gy) < -0.18 and absf(fwd_speed) > 14.0:
+				car_vel_y = maxf(-1.5, (step_gy - prev_gy) / maxf(dt, 0.001) * 0.25)
+			else:
+				car_pos.y = step_gy
+				car_vel_y = 0.0
+		car_ground_normal = car_ground_normal.lerp(target_normal, minf(1.0, dt * 10.0)).normalized()
+
+		# STRICT FINAL WORLD BOUNDARY ENFORCEMENT (runs LAST after all tree/building/wall pushes!)
+		var final_bnd: Vector3 = world.clamp_to_world_bounds(car_pos, 0.0)
+		if final_bnd.x != car_pos.x:
+			car_pos.x = final_bnd.x
+			car_vel.x = -car_vel.x * 0.18
+		if final_bnd.z != car_pos.z:
+			car_pos.z = final_bnd.z
+			car_vel.z = -car_vel.z * 0.18
 		cam_shake = maxf(0.0, cam_shake - dt * 2.4)
 
 		speed = car_vel.length() * (1.0 if fwd_speed >= -0.2 else -1.0)
@@ -1973,23 +2011,23 @@ func _physics_process(dt:float) -> void:
 			var ratio := clampf((kmh - g_low * 0.72) / maxf(g_high - g_low * 0.72, 1.0), 0.0, 1.0)
 			current_rpm = lerpf(current_rpm, lerpf(1200.0 if kmh < 2.0 else 2800.0, 7400.0, ratio), minf(1.0, dt * 10.0))
 
-		# Independent 4-corner spring-damper suspension (FL, FR, RL, RR) working on ALL vehicles!
+		# Independent 4-corner spring-damper suspension (FL, FR, RL, RR) with VISIBLE travel!
 		var corner_offsets := [Vector3(-0.95, 0.0, -1.35), Vector3(0.95, 0.0, -1.35), Vector3(-0.95, 0.0, 1.35), Vector3(0.95, 0.0, 1.35)]
-		var spd_bump_scale := surface_bump_mult * clampf(abs_fwd / 14.0, 0.0, 1.35)
+		var spd_bump_scale := surface_bump_mult * clampf(abs_fwd / 10.0, 0.15, 1.65)
 		for ci in range(4):
 			var c_world: Vector3 = car_pos + car_root.global_transform.basis * corner_offsets[ci]
-			var target_c: float = world.sample_road_bump(c_world.x, c_world.z) * spd_bump_scale * 2.1
-			var spring_f := (target_c - susp_corners[ci]) * 110.0
+			var target_c: float = world.sample_road_bump(c_world.x, c_world.z) * spd_bump_scale * 2.8
+			var spring_f := (target_c - susp_corners[ci]) * 78.0
 			susp_corner_vels[ci] += spring_f * dt
-			susp_corner_vels[ci] *= exp(-11.5 * dt)
-			susp_corners[ci] = clampf(susp_corners[ci] + susp_corner_vels[ci] * dt, -0.055, 0.075)
+			susp_corner_vels[ci] *= exp(-8.5 * dt)
+			susp_corners[ci] = clampf(susp_corners[ci] + susp_corner_vels[ci] * dt, -0.14, 0.18)
 		var front_avg := (susp_corners[0] + susp_corners[1]) * 0.5
 		var rear_avg := (susp_corners[2] + susp_corners[3]) * 0.5
 		var left_avg := (susp_corners[0] + susp_corners[2]) * 0.5
 		var right_avg := (susp_corners[1] + susp_corners[3]) * 0.5
 		susp_y = (front_avg + rear_avg) * 0.5
-		var susp_pitch := clampf((front_avg - rear_avg) * 0.52, -0.05, 0.05)
-		var susp_roll := clampf((left_avg - right_avg) * 0.62, -0.06, 0.06)
+		var susp_pitch := clampf((front_avg - rear_avg) * 0.68, -0.09, 0.09)
+		var susp_roll := clampf((left_avg - right_avg) * 0.85, -0.11, 0.11)
 
 		# Real weight transfer (squat / dive / body roll) layered with 4-corner suspension
 		var long_acc := clampf((fwd_speed - prev_fwd) / maxf(dt, 0.001), -28.0, 28.0)
