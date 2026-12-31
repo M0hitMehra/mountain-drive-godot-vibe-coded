@@ -434,7 +434,7 @@ func _build_mountain_backdrop() -> void:
 		cm.position = pos + Vector3.UP * (h * 0.30)
 		add_child(cm)
 
-	# Scenic lookout stone barrier at Mountain End-of-Road (z = -182m) WITH solid collision!
+	# Scenic lookout stone barrier at Mountain End-of-Road (z = -182m) WITH solid + climbable Jolt collision!
 	var bar := MeshInstance3D.new()
 	var bm := BoxMesh.new()
 	bm.size = Vector3(16.0, 1.05, 1.2)
@@ -443,6 +443,11 @@ func _build_mountain_backdrop() -> void:
 	bar.position = Vector3(_road_x(MOUNTAIN_END_Z), _road_y(MOUNTAIN_END_Z) + 0.5, MOUNTAIN_END_Z - 1.5)
 	add_child(bar)
 	_register_prop_box(bar.position, Vector3(16.0, 2.2, 1.8))
+	_add_box_jolt_body(bar.position, Vector3(16.0, 1.2, 1.4), 3, "mountain_barrier")
+	# Scenic Mountain Lookout concrete staircase + steel ladder climbing to observation deck!
+	var mtn_base := Vector3(_road_x(MOUNTAIN_END_Z) + 5.2, _road_y(MOUNTAIN_END_Z), MOUNTAIN_END_Z - 0.5)
+	_build_staircase(mtn_base + Vector3(-11.0, 0.0, 4.0), Vector3.FORWARD, 2.6, 2.4, 10)
+	_build_ladder(Vector3(_road_x(MOUNTAIN_END_Z) + 6.5, _road_y(MOUNTAIN_END_Z), MOUNTAIN_END_Z - 0.8), Vector3.BACK, 2.6, 0.36)
 
 func _extract_mesh_entries(scene_path: String, center_xz: bool = false, single_mesh_only: bool = false, pick_node_name: String = "") -> Array:
 	var out: Array = []
@@ -604,6 +609,18 @@ func _build_jungle_and_saplings() -> void:
 		rock_xfs.append(Transform3D(Basis(Vector3.UP, rng.randf_range(0, TAU)).scaled(Vector3.ONE * rsc), Vector3(rx, rgy, rz)))
 		_register_prop_circle(rx, rz, 1.9 * rsc, ground_height(rx, rz) + 1.45)
 	_build_mm_from_scene("res://assets/rock_moss_set_01/rock_moss_set_01_1k.gltf", rock_xfs, 2.2, false, 150.0, true, true)
+	# Real Jolt polygon trimesh colliders on mossy boulders (layer 2 = climbable exact shape!)
+	var moss_probe := _extract_mesh_entries("res://assets/rock_moss_set_01/rock_moss_set_01_1k.gltf", true, true)
+	if not moss_probe.is_empty():
+		var m_src_h := float(moss_probe[0]["src_height"])
+		var m_norm_s := 2.2 / maxf(m_src_h, 0.01)
+		var m_norm_b := Basis.IDENTITY.scaled(Vector3.ONE * m_norm_s)
+		var m_lxf: Transform3D = moss_probe[0]["xf"]
+		var m_adj := Transform3D(m_norm_b * m_lxf.basis, m_norm_b * m_lxf.origin)
+		var m_shape: ConcavePolygonShape3D = (moss_probe[0]["mesh"] as Mesh).create_trimesh_shape()
+		m_shape.backface_collision = true
+		for rxf in rock_xfs:
+			_add_shared_trimesh_body(m_shape, rxf * m_adj, "rock", 2)
 
 	# 14 DESTRUCTIBLE young fir saplings strictly along outer road shoulders (single centered mesh, alpha-scissor!)
 	var sap_entries := _extract_mesh_entries("res://assets/fir_hero.glb", true, false, "fir_tree_01_c_LOD0")
@@ -772,6 +789,31 @@ func _place_real_building(glb_path: String, base_pos: Vector3, target_h: float, 
 		var half_x := absf(cos(yaw)) * wx * 0.5 + absf(sin(yaw)) * wz * 0.5
 		var half_z := absf(sin(yaw)) * wx * 0.5 + absf(cos(yaw)) * wz * 0.5
 		solid_boxes.append(AABB(root.position - Vector3(half_x * 0.85, 0.0, half_z * 0.85), Vector3(half_x * 1.7, target_h, half_z * 1.7)))
+	# Real Jolt polygon trimesh collider for exact wall/portico/roof/edge climbing (layer 2)!
+	if not first_b:
+		var b_sb := StaticBody3D.new()
+		b_sb.name = root.name + "_Trimesh"
+		b_sb.collision_layer = 2
+		b_sb.collision_mask = 0
+		b_sb.set_meta("trimesh_kind", "building")
+		b_sb.transform = root.transform
+		var added_shapes := 0
+		for ch in root.get_children():
+			if ch is MeshInstance3D and (ch as MeshInstance3D).mesh != null:
+				var mi := ch as MeshInstance3D
+				var mb := mi.get_aabb()
+				if mb.get_volume() < 0.01 and added_shapes > 0:
+					continue
+				var tsh: ConcavePolygonShape3D = mi.mesh.create_trimesh_shape()
+				tsh.backface_collision = true
+				var cs := CollisionShape3D.new()
+				cs.shape = tsh
+				cs.transform = mi.transform
+				b_sb.add_child(cs)
+				added_shapes += 1
+				if added_shapes >= 6:
+					break
+		add_child(b_sb)
 
 func _build_city_and_enterable_lobbies() -> void:
 	facade_mats.clear()
@@ -796,7 +838,14 @@ func _build_city_and_enterable_lobbies() -> void:
 		{"pos": Vector3(-21.0, 0.0, 194.0), "side": -1.0, "h": 60.0, "col": Color(0.24, 0.28, 0.34)},
 	]
 	for spec in enterable_specs:
-		_build_enterable_skyscraper(spec["pos"], float(spec["side"]), float(spec["h"]), spec["col"], 0.42)
+		var bp: Vector3 = spec["pos"]
+		var ss: float = float(spec["side"])
+		_build_enterable_skyscraper(bp, ss, float(spec["h"]), spec["col"], 0.42)
+		# Real steel rung ladder mounted cleanly on the front pier facing the avenue!
+		var front_face_x := bp.x - ss * 8.15
+		_build_ladder(Vector3(front_face_x, bp.y, bp.z - 6.5), Vector3(-ss, 0.0, 0.0), 5.6, 0.36)
+		# Real multi-step exterior concrete staircase leading up beside each enterable lobby!
+		_build_staircase(Vector3(bp.x - ss * 5.0, bp.y, bp.z + 9.2), Vector3.FORWARD * 0.0 + Vector3(ss, 0.0, 0.0), 2.4, 5.6, 20)
 
 	# High-rise glass skyscrapers at TRUE 1:1 HUMAN SCALE (225-265m -> front doors are 2.2-2.6m tall vs 1.83m player!)
 	_place_real_building("res://assets/buildings/noo0098778_skyscraper.glb_skyscraper.glb", Vector3(-66.0, 0.0, 144.0), 235.0, 0.0, Color(0.76, 0.86, 0.98), "downtown_tower", 200.0, 275.0)
@@ -874,6 +923,121 @@ func _add_solid_wall(center: Vector3, sz: Vector3, mat: Material) -> void:
 	mi.mesh = bm; mi.position = center; mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 	add_child(mi)
 	solid_boxes.append(AABB(center - sz * 0.5, sz))
+	_add_box_jolt_body(center, sz, 3, "lobby_wall")
+
+func _add_box_jolt_body(center: Vector3, sz: Vector3, layer: int, kind: String) -> void:
+	var sb := StaticBody3D.new()
+	sb.collision_layer = layer
+	sb.collision_mask = 0
+	sb.set_meta("surface", "concrete")
+	sb.set_meta("kind", kind)
+	sb.position = center
+	var cs := CollisionShape3D.new()
+	var bx := BoxShape3D.new()
+	bx.size = sz
+	cs.shape = bx
+	sb.add_child(cs)
+	add_child(sb)
+
+func _add_shared_trimesh_body(shape: ConcavePolygonShape3D, xf: Transform3D, kind: String, layer: int = 2) -> void:
+	var sb := StaticBody3D.new()
+	sb.collision_layer = layer
+	sb.collision_mask = 0
+	sb.set_meta("trimesh_kind", kind)
+	sb.transform = xf
+	var cs := CollisionShape3D.new()
+	cs.shape = shape
+	sb.add_child(cs)
+	add_child(sb)
+
+func _build_staircase(base_pos: Vector3, dir_xz: Vector3, width: float, total_h: float, steps: int) -> void:
+	var dir := Vector3(dir_xz.x, 0.0, dir_xz.z).normalized()
+	var step_h := total_h / float(maxi(steps, 1))
+	var step_d := 0.42
+	var stair_mat := StandardMaterial3D.new()
+	stair_mat.albedo_color = Color(0.56, 0.57, 0.59)
+	stair_mat.roughness = 0.88
+	var root := Node3D.new()
+	root.name = "ConcreteStaircase"
+	root.set_meta("is_staircase", true)
+	add_child(root)
+	var yaw := atan2(dir.x, dir.z)
+	for i in range(steps):
+		var h_top := float(i + 1) * step_h
+		var center := base_pos + dir * (float(i) * step_d + step_d * 0.5) + Vector3.UP * (h_top * 0.5)
+		var mi := MeshInstance3D.new()
+		var bm := BoxMesh.new()
+		bm.size = Vector3(width, h_top, step_d)
+		bm.material = stair_mat
+		mi.mesh = bm
+		mi.position = center
+		mi.rotation.y = yaw
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+		root.add_child(mi)
+		var sb := StaticBody3D.new()
+		sb.collision_layer = 3
+		sb.collision_mask = 0
+		sb.set_meta("surface", "concrete")
+		sb.set_meta("is_stair_step", true)
+		sb.position = center
+		sb.rotation.y = yaw
+		var cs := CollisionShape3D.new()
+		var bx := BoxShape3D.new()
+		bx.size = bm.size
+		cs.shape = bx
+		sb.add_child(cs)
+		root.add_child(sb)
+		solid_boxes.append(AABB(center - Vector3(absf(cos(yaw))*width + absf(sin(yaw))*step_d, h_top, absf(sin(yaw))*width + absf(cos(yaw))*step_d) * 0.5, Vector3(absf(cos(yaw))*width + absf(sin(yaw))*step_d, h_top, absf(sin(yaw))*width + absf(cos(yaw))*step_d)))
+
+func _build_ladder(base_pos: Vector3, outward_normal: Vector3, height: float, rung_spacing: float = 0.36) -> void:
+	var n := Vector3(outward_normal.x, 0.0, outward_normal.z).normalized()
+	var right := Vector3(n.z, 0.0, -n.x).normalized()
+	var steel_mat := StandardMaterial3D.new()
+	steel_mat.albedo_color = Color(0.28, 0.30, 0.34)
+	steel_mat.metallic = 0.85
+	steel_mat.roughness = 0.32
+	var root := Node3D.new()
+	root.name = "SteelLadder"
+	root.set_meta("is_ladder", true)
+	add_child(root)
+	# Twin steel side rails
+	var rail_m := CylinderMesh.new()
+	rail_m.top_radius = 0.035; rail_m.bottom_radius = 0.035; rail_m.height = height + 0.35; rail_m.material = steel_mat
+	for side_s in [-0.30, 0.30]:
+		var rm := MeshInstance3D.new()
+		rm.mesh = rail_m
+		rm.position = base_pos + right * float(side_s) + Vector3.UP * ((height + 0.35) * 0.5)
+		root.add_child(rm)
+	# Horizontal steel rungs every rung_spacing (0.36m)
+	var rung_m := CylinderMesh.new()
+	rung_m.top_radius = 0.022; rung_m.bottom_radius = 0.022; rung_m.height = 0.62; rung_m.material = steel_mat
+	var yaw := atan2(n.x, n.z)
+	var ry := rung_spacing
+	while ry <= height + 0.05:
+		var rg := MeshInstance3D.new()
+		rg.mesh = rung_m
+		rg.position = base_pos + Vector3.UP * ry
+		rg.rotation = Vector3(0.0, yaw, PI * 0.5)
+		root.add_child(rg)
+		ry += rung_spacing
+	# Dedicated Jolt ladder climb volume on layer 16 (5th bit)
+	var lsb := StaticBody3D.new()
+	lsb.collision_layer = 16
+	lsb.collision_mask = 0
+	lsb.set_meta("is_ladder", true)
+	lsb.set_meta("bottom_y", base_pos.y)
+	lsb.set_meta("top_y", base_pos.y + height)
+	lsb.set_meta("normal", n)
+	lsb.set_meta("anchor", base_pos)
+	lsb.set_meta("rung_spacing", rung_spacing)
+	lsb.position = base_pos + Vector3.UP * (height * 0.5)
+	lsb.rotation.y = yaw
+	var lcs := CollisionShape3D.new()
+	var lbx := BoxShape3D.new()
+	lbx.size = Vector3(0.75, height + 0.35, 0.32)
+	lcs.shape = lbx
+	lsb.add_child(lcs)
+	root.add_child(lsb)
 
 func _add_parallax_box(center: Vector3, sz: Vector3, conc_col: Color, glass_col: Color, seed_val: float, density: float) -> MeshInstance3D:
 	var mat := ShaderMaterial.new()
@@ -911,6 +1075,18 @@ func _build_sea_and_shore() -> void:
 		Transform3D(Basis(Vector3.UP, 2.1).scaled(Vector3(1.2, 1.0, 1.1)), Vector3(56.0, -3.4, SHORE_Z - 4.0)),
 	]
 	_build_mm_from_scene("res://assets/rock_face_01/rock_face_01_1k.gltf", cr_xfs, 4.2, false, 240.0, true, true)
+	# Real Jolt trimesh colliders on coastal beach rocks (layer 2!)
+	var cr_probe := _extract_mesh_entries("res://assets/rock_face_01/rock_face_01_1k.gltf", true, true)
+	if not cr_probe.is_empty():
+		var c_src_h := float(cr_probe[0]["src_height"])
+		var c_norm_s := 4.2 / maxf(c_src_h, 0.01)
+		var c_norm_b := Basis.IDENTITY.scaled(Vector3.ONE * c_norm_s)
+		var c_lxf: Transform3D = cr_probe[0]["xf"]
+		var c_adj := Transform3D(c_norm_b * c_lxf.basis, c_norm_b * c_lxf.origin)
+		var c_shape: ConcavePolygonShape3D = (cr_probe[0]["mesh"] as Mesh).create_trimesh_shape()
+		c_shape.backface_collision = true
+		for cxf in cr_xfs:
+			_add_shared_trimesh_body(c_shape, cxf * c_adj, "rock", 2)
 	_register_prop_circle(-56.0, SHORE_Z - 4.0, 3.0, ground_height(-56.0, SHORE_Z - 4.0) + 2.4)
 	_register_prop_circle(56.0, SHORE_Z - 4.0, 3.2, ground_height(56.0, SHORE_Z - 4.0) + 2.6)
 

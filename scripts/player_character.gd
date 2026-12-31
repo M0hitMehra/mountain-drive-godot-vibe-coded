@@ -16,6 +16,10 @@ const CLIMB_SPEED := 2.6
 const SHIMMY_SPEED := 2.0
 const CLIMB_WALL_OFFSET := 0.42
 const STAMINA_CLIMB_DRAIN := 5.5
+const STEP_HEIGHT := 0.45
+
+func get_step_height() -> float:
+	return STEP_HEIGHT
 
 const RGBMoCapReceiverScript = preload("res://addons/rgbmocap_godot/rgbmocap_receiver.gd")
 
@@ -272,19 +276,21 @@ func _process(dt: float) -> void:
 			_add_bone_euler("LeftLeg", Vector3(1.25 * tuck, 0.0, 0.0), cw)
 			_add_bone_euler("RightUpLeg", Vector3(-0.35 * tuck, 0.0, 0.0), cw)
 		else:
-			var sway := sin(climb_phase) if (climb_state == "climb_move" or climb_state == "climb_shimmy") else sin(breath_phase) * 0.08
+			var is_lad := climb_state == "climb_ladder"
+			var lad_phase := (global_position.y / 0.36) * PI if is_lad else climb_phase
+			var sway := sin(lad_phase) if (is_lad or climb_state == "climb_move" or climb_state == "climb_shimmy") else sin(breath_phase) * 0.08
 			var shim := 0.35 if climb_state == "climb_shimmy" else 0.0
-			# Alternating hand-over-hand reaching + opposite knee pump!
-			_add_bone_euler("LeftArm", Vector3(-2.15 + sway * 0.55, 0.0, -0.28 - shim * maxf(0.0, sway)), cw)
-			_add_bone_euler("LeftForeArm", Vector3(-0.55 - maxf(0.0, -sway) * 0.45, 0.0, 0.0), cw)
-			_add_bone_euler("RightArm", Vector3(-2.15 - sway * 0.55, 0.0, 0.28 + shim * maxf(0.0, -sway)), cw)
-			_add_bone_euler("RightForeArm", Vector3(-0.55 - maxf(0.0, sway) * 0.45, 0.0, 0.0), cw)
-			_add_bone_euler("Spine", Vector3(0.22, sway * (0.14 if climb_state == "climb_shimmy" else 0.06), 0.0), cw)
+			# Alternating hand-over-hand reaching (or exact steel-rung grab cycle on ladders!) + opposite knee pump!
+			_add_bone_euler("LeftArm", Vector3((-2.05 if is_lad else -2.15) + sway * 0.58, 0.0, -0.22 - shim * maxf(0.0, sway)), cw)
+			_add_bone_euler("LeftForeArm", Vector3(-0.62 - maxf(0.0, -sway) * 0.48, 0.0, 0.0), cw)
+			_add_bone_euler("RightArm", Vector3((-2.05 if is_lad else -2.15) - sway * 0.58, 0.0, 0.22 + shim * maxf(0.0, -sway)), cw)
+			_add_bone_euler("RightForeArm", Vector3(-0.62 - maxf(0.0, sway) * 0.48, 0.0, 0.0), cw)
+			_add_bone_euler("Spine", Vector3(0.16 if is_lad else 0.22, sway * (0.14 if climb_state == "climb_shimmy" else 0.05), 0.0), cw)
 			_add_bone_euler("Head", Vector3(-0.35, 0.0, 0.0), cw)
-			_add_bone_euler("LeftUpLeg", Vector3(-0.45 - sway * 0.42, 0.0, 0.0), cw)
-			_add_bone_euler("LeftLeg", Vector3(0.68 + maxf(0.0, sway) * 0.48, 0.0, 0.0), cw)
-			_add_bone_euler("RightUpLeg", Vector3(-0.45 + sway * 0.42, 0.0, 0.0), cw)
-			_add_bone_euler("RightLeg", Vector3(0.68 + maxf(0.0, -sway) * 0.48, 0.0, 0.0), cw)
+			_add_bone_euler("LeftUpLeg", Vector3(-0.48 - sway * 0.46, 0.0, 0.0), cw)
+			_add_bone_euler("LeftLeg", Vector3(0.72 + maxf(0.0, sway) * 0.52, 0.0, 0.0), cw)
+			_add_bone_euler("RightUpLeg", Vector3(-0.48 + sway * 0.46, 0.0, 0.0), cw)
+			_add_bone_euler("RightLeg", Vector3(0.72 + maxf(0.0, -sway) * 0.52, 0.0, 0.0), cw)
 
 	if _pose_blend_air > 0.01:
 		_add_bone_euler("LeftUpLeg", Vector3(-0.42, 0.0, 0.0), _pose_blend_air)
@@ -343,10 +349,99 @@ func deactivate() -> void:
 	if is_instance_valid(puddle_splash): puddle_splash.emitting = false
 	if is_instance_valid(dirt_dust): dirt_dust.emitting = false
 
+func probe_jolt_ledge(origin: Vector3, fwd: Vector3) -> Dictionary:
+	if not is_inside_tree() or get_world_3d() == null:
+		return {"hit": false}
+	var space := get_world_3d().direct_space_state
+	if space == null:
+		return {"hit": false}
+	var fdir := Vector3(fwd.x, 0.0, fwd.z)
+	if fdir.length_squared() < 0.001:
+		fdir = Vector3.FORWARD
+	fdir = fdir.normalized()
+
+	# Ray 1: Chest ray (+1.05m) with waist fallback (+0.65m) against REAL polygon trimesh geometry (layer 2)
+	var h1 := {}
+	for ray_h in [1.05, 0.65]:
+		var rf := origin + Vector3.UP * float(ray_h)
+		var q1 := PhysicsRayQueryParameters3D.create(rf, rf + fdir * 1.65)
+		q1.collision_mask = 2
+		h1 = space.intersect_ray(q1)
+		if not h1.is_empty():
+			break
+	if h1.is_empty():
+		return {"hit": false}
+	var hit_p: Vector3 = h1.position
+	var hit_n: Vector3 = (h1.normal as Vector3).normalized()
+	if hit_n.y > 0.72:
+		return {"hit": false} # Flat slope -> walkable, not a vertical climb face
+
+	# Ray 2: Head clear check (does the polygon ledge end above player's hands?)
+	var head_from := origin + Vector3.UP * 1.95
+	var q2 := PhysicsRayQueryParameters3D.create(head_from, head_from + fdir * 1.75)
+	q2.collision_mask = 2
+	var h2 := space.intersect_ray(q2)
+	var has_ledge := h2.is_empty()
+
+	# Ray 3: Downward edge probe onto exact real triangle top surface!
+	var top_y := origin.y + 4.5
+	var ledge_from := Vector3(hit_p.x - hit_n.x * 0.35, origin.y + 2.8, hit_p.z - hit_n.z * 0.35)
+	var q3 := PhysicsRayQueryParameters3D.create(ledge_from, Vector3(ledge_from.x, origin.y + 0.08, ledge_from.z))
+	q3.collision_mask = 3
+	var h3 := space.intersect_ray(q3)
+	if not h3.is_empty() and (h3.normal as Vector3).y >= 0.55:
+		top_y = float(h3.position.y)
+		has_ledge = true
+	return {"hit": true, "kind": "trimesh", "point": Vector3(hit_p.x, origin.y, hit_p.z), "normal": Vector3(hit_n.x, 0.0, hit_n.z).normalized(), "top_y": top_y, "base_y": origin.y - 0.1, "has_ledge": has_ledge}
+
 func try_start_climb(world, car_pos: Vector3) -> bool:
-	if world == null or not world.has_method("query_climbable_surface") or exhausted:
+	if exhausted:
 		return false
 	var fwd := Vector3(-sin(rotation.y), 0.0, -cos(rotation.y))
+
+	# 1. Check real steel rung ladders FIRST (Jolt collision layer 16!)
+	if is_inside_tree() and get_world_3d() != null:
+		var space := get_world_3d().direct_space_state
+		if space != null:
+			var lq := PhysicsRayQueryParameters3D.create(global_position + Vector3.UP * 1.0, global_position + Vector3.UP * 1.0 + fwd * 1.65)
+			lq.collision_mask = 16
+			var lhit := space.intersect_ray(lq)
+			if not lhit.is_empty() and lhit.collider != null and (lhit.collider as Node).has_meta("is_ladder"):
+				var lc := lhit.collider as Node
+				climb_normal = (lc.get_meta("normal") as Vector3).normalized()
+				climb_point = lc.get_meta("anchor") as Vector3
+				climb_top_y = float(lc.get_meta("top_y"))
+				climb_base_y = float(lc.get_meta("bottom_y"))
+				climb_kind = "ladder"
+				climb_state = "climb_ladder"
+				climb_phase = 0.0
+				velocity = Vector3.ZERO
+				rotation.y = atan2(climb_normal.x, climb_normal.z)
+				global_position.x = climb_point.x + climb_normal.x * CLIMB_WALL_OFFSET
+				global_position.z = climb_point.z + climb_normal.z * CLIMB_WALL_OFFSET
+				_play_anim("Idle", 0.10)
+				return true
+
+	# 2. Check REAL polygon trimesh faces & exact ledges via 3-ray Jolt probe (buildings, rocks, stairs, walls!)
+	var tri_hit := probe_jolt_ledge(global_position, fwd)
+	if bool(tri_hit.get("hit", false)):
+		climb_normal = (tri_hit["normal"] as Vector3).normalized()
+		climb_point = tri_hit["point"] as Vector3
+		climb_top_y = float(tri_hit["top_y"])
+		climb_base_y = float(tri_hit["base_y"])
+		climb_kind = "trimesh"
+		climb_phase = 0.0
+		climb_state = "climb_idle"
+		velocity = Vector3.ZERO
+		rotation.y = atan2(climb_normal.x, climb_normal.z)
+		global_position.x = climb_point.x + climb_normal.x * CLIMB_WALL_OFFSET
+		global_position.z = climb_point.z + climb_normal.z * CLIMB_WALL_OFFSET
+		_play_anim("Idle", 0.12)
+		return true
+
+	# 3. Fallback for dynamic car & MultiMesh tree trunks
+	if world == null or not world.has_method("query_climbable_surface"):
+		return false
 	var hit: Dictionary = world.query_climbable_surface(global_position, fwd, 1.55, car_pos)
 	if not bool(hit.get("hit", false)):
 		return false
@@ -382,6 +477,22 @@ func step_climb_input(dt: float, fwd_in: float, right_in: float, jump_pressed: b
 		climb_state = "none"
 		climb_cooldown = 0.28
 		velocity = climb_normal * 1.6
+		return
+	if climb_kind == "ladder":
+		# Dedicated steel rung ladder climbing!
+		if absf(fwd_in) > 0.1:
+			global_position.y += fwd_in * (CLIMB_SPEED * 1.1) * dt
+			stamina = maxf(0.0, stamina - STAMINA_CLIMB_DRAIN * 0.55 * dt)
+		rotation.y = atan2(climb_normal.x, climb_normal.z)
+		if global_position.y >= climb_top_y - 0.35 and (fwd_in > 0.1 or jump_pressed):
+			climb_state = "climb_mantle"
+			mantle_t = 0.0
+			mantle_start = global_position
+			mantle_end = Vector3(climb_point.x - climb_normal.x * 0.65, climb_top_y + 0.05, climb_point.z - climb_normal.z * 0.65)
+			return
+		if global_position.y <= climb_base_y + 0.02 and fwd_in < -0.1:
+			climb_state = "none"
+			climb_cooldown = 0.25
 		return
 	# Wall-jump away if pressing Space mid-wall (below ledge mantle threshold)
 	if jump_pressed and (global_position.y + 1.75 < climb_top_y - 0.45):
