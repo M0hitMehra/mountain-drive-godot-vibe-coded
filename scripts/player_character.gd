@@ -78,6 +78,10 @@ var near_climb_prompt := false
 var _pose_blend_climb := 0.0
 var action_clip := ""
 var action_timer := 0.0
+var _prev_ground_y := 0.0
+var _punch_toggle := false
+var _q_was_down := false
+var _x_was_down := false
 
 func trigger_action_clip(clip: String, duration: float = 0.55) -> void:
 	if anim_player == null:
@@ -274,11 +278,13 @@ func set_external_pose(pose_name: String, weight: float) -> void:
 	_external_pose_weight = clampf(weight, 0.0, 1.0)
 	if mixamo_loaded and anim_player != null:
 		if pose_name == "entry_open" or pose_name == "entry_climb":
-			_play_anim("mixamo/Entering_Car", 0.12)
+			_play_anim("mixamo/Entering_Car", 0.10, 2.8)
 		elif pose_name == "exit_climb":
-			_play_anim("mixamo/Exiting_Car", 0.12)
+			_play_anim("mixamo/Exiting_Car", 0.10, 3.0)
 		elif pose_name == "driving":
-			_play_anim("mixamo/Driving", 0.12)
+			_play_anim("mixamo/Driving", 0.12, 1.0)
+		elif pose_name == "none":
+			anim_player.speed_scale = 1.0
 
 func _add_bone_euler(short_name: String, euler: Vector3, weight: float) -> void:
 	if _skeleton == null or weight <= 0.005 or not _bones.has(short_name):
@@ -295,8 +301,11 @@ func _process(_dt: float) -> void:
 		if action_timer <= 0.0:
 			action_clip = ""
 
-func _play_anim(anim_name: String, blend_t: float = 0.18) -> void:
-	if anim_player == null or current_anim == anim_name:
+func _play_anim(anim_name: String, blend_t: float = 0.18, spd: float = 1.0) -> void:
+	if anim_player == null:
+		return
+	anim_player.speed_scale = spd
+	if current_anim == anim_name:
 		return
 	if anim_player.has_animation(anim_name):
 		anim_player.play(anim_name, blend_t)
@@ -524,28 +533,25 @@ func step_on_foot(dt: float, world, car_pos: Vector3, weather: float, puddle_lev
 	if climb_state != "none":
 		near_climb_prompt = false
 		step_climb_input(dt, fwd_in, right_in, jump_pressed, crouching, world)
-		if anim_player != null:
-			anim_player.speed_scale = 1.0
 		if mixamo_loaded:
 			if climb_state == "climb_mantle":
-				_play_anim("mixamo/Climbing", 0.08)
+				_play_anim("mixamo/Climbing", 0.08, 1.35)
 			elif climb_state == "climb_ladder":
 				if absf(fwd_in) > 0.1:
-					if anim_player != null: anim_player.speed_scale = 1.15 if fwd_in > 0.0 else -1.0
-					_play_anim("mixamo/Climbing_Ladder", 0.08)
+					_play_anim("mixamo/Climbing_Ladder", 0.08, 1.25 if fwd_in > 0.0 else -1.1)
 				else:
-					_play_anim("mixamo/Hanging_Idle", 0.12)
+					_play_anim("mixamo/Hanging_Idle", 0.12, 1.0)
 			elif climb_state == "climb_move" or climb_state == "climb_shimmy":
-				_play_anim("mixamo/Climbing", 0.10)
+				_play_anim("mixamo/Climbing", 0.10, 1.15 if fwd_in >= 0.0 else -0.95)
 			else:
-				_play_anim("mixamo/Hanging_Idle", 0.14)
+				_play_anim("mixamo/Hanging_Idle", 0.14, 1.0)
 		elif ual_loaded:
 			if climb_state == "climb_mantle":
-				_play_anim("ual/Interact", 0.08)
+				_play_anim("ual/Interact", 0.08, 1.0)
 			elif climb_state == "climb_move" or climb_state == "climb_shimmy" or (climb_state == "climb_ladder" and absf(fwd_in) > 0.1):
-				_play_anim("ual/Push", 0.10)
+				_play_anim("ual/Push", 0.10, 1.0)
 			else:
-				_play_anim("ual/Crouch_Idle", 0.12)
+				_play_anim("ual/Crouch_Idle", 0.12, 1.0)
 		if model_root != null:
 			model_root.basis = Basis.IDENTITY
 		breath_phase = fposmod(breath_phase + 2.6 * dt, TAU)
@@ -683,9 +689,10 @@ func step_on_foot(dt: float, world, car_pos: Vector3, weather: float, puddle_lev
 	var w_depth := float(world.get_water_depth_at(global_position)) if world.has_method("get_water_depth_at") else 0.0
 	if anim_player != null:
 		anim_player.speed_scale = lerpf(0.75, 1.0, clampf(foot_drag, 0.5, 1.0))
-	# Check real stair climbing (Mixamo stairs clips when walking/running on concrete staircases!)
+	# Check real stair climbing using REAL height delta (_prev_ground_y) so Descending_Stairs works!
 	var on_stair_now := false
-	var stair_dy := 0.0
+	var stair_dy := global_position.y - _prev_ground_y
+	_prev_ground_y = global_position.y
 	if is_inside_tree() and get_world_3d() != null and grounded and h_speed > 0.35:
 		var sp := get_world_3d().direct_space_state
 		if sp != null:
@@ -694,37 +701,41 @@ func step_on_foot(dt: float, world, car_pos: Vector3, weather: float, puddle_lev
 			var sh := sp.intersect_ray(sq)
 			if not sh.is_empty() and sh.collider != null and (sh.collider as Node).has_meta("is_stair_step"):
 				on_stair_now = true
-				stair_dy = velocity.y
 
+	var q_down := Input.is_physical_key_pressed(KEY_Q)
+	var x_down := Input.is_physical_key_pressed(KEY_X)
+	if q_down and not _q_was_down and action_timer <= 0.0:
+		_punch_toggle = not _punch_toggle
+		trigger_action_clip("Punch_Jab" if _punch_toggle else "Punch_Cross", 0.55)
+	if x_down and not _x_was_down and action_timer <= 0.0:
+		trigger_action_clip("Hit_Chest", 0.40)
+	_q_was_down = q_down
+	_x_was_down = x_down
+
+	var loc_spd := lerpf(0.75, 1.0, clampf(foot_drag, 0.5, 1.0))
 	if action_timer > 0.0 and not action_clip.is_empty():
-		_play_anim(action_clip, 0.08)
-	elif Input.is_physical_key_pressed(KEY_Q):
-		trigger_action_clip("Punch_Cross", 0.55)
-	elif Input.is_physical_key_pressed(KEY_X):
-		trigger_action_clip("Hit_Chest", 0.50)
+		_play_anim(action_clip, 0.08, 1.0)
 	elif w_depth > 0.35 and ual_loaded:
-		_play_anim("ual/Swim_Fwd" if h_speed > 0.4 else "ual/Swim_Idle", 0.18)
-	elif not grounded and mixamo_loaded and global_position.y > ground_y + 0.35 and velocity.y > -2.0:
-		_play_anim("mixamo/Jumping_To_Hanging", 0.12)
+		_play_anim("ual/Swim_Fwd" if h_speed > 0.4 else "ual/Swim_Idle", 0.18, 1.0)
 	elif not grounded and ual_loaded:
-		_play_anim("ual/Jump", 0.10)
+		_play_anim("ual/Jump", 0.10, 1.0)
 	elif on_stair_now and mixamo_loaded:
-		if stair_dy < -0.1:
-			_play_anim("mixamo/Descending_Stairs", 0.12)
+		if stair_dy < -0.005:
+			_play_anim("mixamo/Descending_Stairs", 0.10, 1.0)
 		elif sprinting or h_speed > 5.0:
-			_play_anim("mixamo/Running_Up_Stairs", 0.12)
+			_play_anim("mixamo/Running_Up_Stairs", 0.10, 1.0)
 		else:
-			_play_anim("mixamo/Walking_Up_The_Stairs", 0.12)
+			_play_anim("mixamo/Walking_Up_The_Stairs", 0.10, 1.0)
 	elif crouching and ual_loaded:
-		_play_anim("ual/Crouch_Fwd" if h_speed > 0.3 else "ual/Crouch_Idle", 0.16)
+		_play_anim("ual/Crouch_Fwd" if h_speed > 0.3 else "ual/Crouch_Idle", 0.16, loc_spd)
 	elif sprinting and h_speed > 4.5 and ual_loaded:
-		_play_anim("ual/Sprint", 0.14)
+		_play_anim("ual/Sprint", 0.14, loc_spd)
 	elif h_speed > 5.0 * foot_drag:
-		_play_anim("ual/Jog_Fwd" if ual_loaded else "Run", 0.16)
+		_play_anim("ual/Jog_Fwd" if ual_loaded else "Run", 0.16, loc_spd)
 	elif h_speed > 0.35:
-		_play_anim("ual/Walk" if ual_loaded else "Walk", 0.16)
+		_play_anim("ual/Walk" if ual_loaded else "Walk", 0.16, loc_spd)
 	else:
-		_play_anim("ual/Idle" if ual_loaded else "Idle", 0.22)
+		_play_anim("ual/Idle" if ual_loaded else "Idle", 0.22, 1.0)
 
 	# Environmental effects: splash & ripple the ACTUAL water ONLY when stepping inside a puddle or water ford!
 	var sinfo: Dictionary = world.get_surface_info(global_position, near.lateral)

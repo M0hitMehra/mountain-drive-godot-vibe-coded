@@ -214,8 +214,8 @@ func tick(dt: float) -> Dictionary:
 				_set_player_pose("entry_open", s * 0.7)
 				camera_blend_weight = lerpf(camera_blend_weight, 1.0, minf(1.0, dt * 8.0))
 				if t >= 1.0:
-					_enter_phase(Phase.OPEN, 0.34)
-					_tween_door(true, 0.32)
+					_enter_phase(Phase.OPEN, 0.48)
+					_tween_door(true, 0.40)
 			Phase.OPEN:
 				_set_player_pose("entry_open", 1.0)
 				camera_blend_weight = 1.0
@@ -236,17 +236,12 @@ func tick(dt: float) -> Dictionary:
 			Phase.CLIMB:
 				_player_node.global_position = _door_pos.lerp(_seat_pos, 0.4 + 0.6 * s)
 				_set_player_pose("entry_climb", 1.0)
-				var mr_in = _player_node.get("model_root")
-				if mr_in is Node3D:
-					(mr_in as Node3D).position.y = -0.26 * sin(t * PI)
 				camera_blend_weight = lerpf(1.0, 0.0, clampf((t - 0.5) * 2.0, 0.0, 1.0))
 				if t >= 1.0:
-					if mr_in is Node3D:
-						(mr_in as Node3D).position.y = 0.0
 					_set_player_pose("none", 0.0)
 					_player_node.visible = false
-					_enter_phase(Phase.CLOSE, 0.28)
-					_tween_door(false, 0.26)
+					_enter_phase(Phase.CLOSE, 0.30)
+					_tween_door(false, 0.28)
 			Phase.CLOSE:
 				camera_blend_weight = lerpf(camera_blend_weight, 0.0, minf(1.0, dt * 8.0))
 				if t >= 1.0:
@@ -263,13 +258,8 @@ func tick(dt: float) -> Dictionary:
 			Phase.CLIMB:
 				_player_node.global_position = _seat_pos.lerp(_door_pos, s)
 				_set_player_pose("exit_climb", 1.0 - s * 0.4)
-				var mr_out = _player_node.get("model_root")
-				if mr_out is Node3D:
-					(mr_out as Node3D).position.y = -0.22 * sin(t * PI)
 				if t >= 1.0:
-					if mr_out is Node3D:
-						(mr_out as Node3D).position.y = 0.0
-					_enter_phase(Phase.AWAY, 0.24)
+					_enter_phase(Phase.AWAY, 0.34)
 			Phase.AWAY:
 				_player_node.global_position = _door_pos.lerp(_door_pos + left_dir * 0.45, s)
 				_player_node.rotation.y = lerp_angle(_car_yaw + PI * 0.5, _car_yaw + 0.35, s)
