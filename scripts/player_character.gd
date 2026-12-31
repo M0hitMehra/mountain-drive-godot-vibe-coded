@@ -25,6 +25,7 @@ const RGBMoCapReceiverScript = preload("res://addons/rgbmocap_godot/rgbmocap_rec
 
 var model_root: Node3D
 var anim_player: AnimationPlayer
+var ual_loaded := false
 var rgbmocap_receiver: Node
 var _skeleton: Skeleton3D
 var _bones: Dictionary = {}
@@ -74,6 +75,20 @@ var mantle_start := Vector3.ZERO
 var mantle_end := Vector3.ZERO
 var near_climb_prompt := false
 var _pose_blend_climb := 0.0
+var action_clip := ""
+var action_timer := 0.0
+
+func trigger_action_clip(clip: String, duration: float = 0.55) -> void:
+	if anim_player == null:
+		return
+	var target := clip
+	if ual_loaded and anim_player.has_animation("ual/" + clip):
+		target = "ual/" + clip
+	if anim_player.has_animation(target):
+		action_clip = target
+		action_timer = duration
+		current_anim = ""
+		_play_anim(target, 0.08)
 
 func _ready() -> void:
 	collision_layer = 8
@@ -102,6 +117,13 @@ func _ready() -> void:
 					var anim := anim_player.get_animation(anim_name)
 					if anim != null:
 						anim.loop_mode = Animation.LOOP_LINEAR
+			# Load all 46 REAL CC0 Quaternius Universal Animation Library mocap clips retargeted onto mixamorig_*!
+			if ResourceLoader.exists("res://assets/anims/ual_mixamo_lib.res"):
+				var ual_lib := load("res://assets/anims/ual_mixamo_lib.res") as AnimationLibrary
+				if ual_lib != null and not anim_player.has_animation_library("ual"):
+					anim_player.add_animation_library("ual", ual_lib)
+					ual_loaded = true
+					print("[PlayerCharacter] Loaded %d real CC0 UAL mocap clips (Sprint, Crouch, Jump, Swim, Driving, Punch, HitReact, Interact...)" % ual_lib.get_animation_list().size())
 			_play_anim("Idle", 0.1)
 		# Attach toyxyz_RGBMocap live receiver (listens passively on 127.0.0.1:49168)
 		rgbmocap_receiver = RGBMoCapReceiverScript.new()
@@ -251,78 +273,12 @@ func _add_bone_euler(short_name: String, euler: Vector3, weight: float) -> void:
 	var add_q := Quaternion.from_euler(euler * weight)
 	_skeleton.set_bone_pose_rotation(bi, (cur_q * add_q).normalized())
 
-func _process(dt: float) -> void:
-	if _skeleton == null or not visible:
-		return
-	# Smooth procedural Mixamo bone layering on top of Idle/Walk/Run (Jump, Crouch, Door Reach/Climb, Universal Climbing!)
-	var target_climb := 1.0 if climb_state != "none" else 0.0
-	_pose_blend_climb = lerpf(_pose_blend_climb, target_climb, minf(1.0, dt * 12.0))
-	var target_air := 1.0 if (is_active and climb_state == "none" and absf(velocity.y) > 0.6) else 0.0
-	_pose_blend_air = lerpf(_pose_blend_air, target_air, minf(1.0, dt * 10.0))
-	_pose_blend_ext = lerpf(_pose_blend_ext, _external_pose_weight if _external_pose != "none" else 0.0, minf(1.0, dt * 10.0))
-
-	if _pose_blend_climb > 0.01:
-		var cw := _pose_blend_climb
-		if climb_state == "climb_mantle":
-			# Hand press down, deep chest duck, high knee tuck pulling onto standable ledge!
-			var mt := clampf(mantle_t, 0.0, 1.0)
-			var tuck := sin(mt * PI)
-			_add_bone_euler("Spine", Vector3(0.55 * tuck, 0.0, 0.0), cw)
-			_add_bone_euler("Spine1", Vector3(0.32 * tuck, 0.0, 0.0), cw)
-			_add_bone_euler("Head", Vector3(-0.30 * tuck, 0.0, 0.0), cw)
-			_add_bone_euler("LeftArm", Vector3(-0.85 + mt * 0.65, 0.0, -0.22), cw)
-			_add_bone_euler("RightArm", Vector3(-0.85 + mt * 0.65, 0.0, 0.22), cw)
-			_add_bone_euler("LeftUpLeg", Vector3(-1.05 * tuck, 0.0, 0.0), cw)
-			_add_bone_euler("LeftLeg", Vector3(1.25 * tuck, 0.0, 0.0), cw)
-			_add_bone_euler("RightUpLeg", Vector3(-0.35 * tuck, 0.0, 0.0), cw)
-		else:
-			var is_lad := climb_state == "climb_ladder"
-			var lad_phase := (global_position.y / 0.36) * PI if is_lad else climb_phase
-			var sway := sin(lad_phase) if (is_lad or climb_state == "climb_move" or climb_state == "climb_shimmy") else sin(breath_phase) * 0.08
-			var shim := 0.35 if climb_state == "climb_shimmy" else 0.0
-			# Alternating hand-over-hand reaching (or exact steel-rung grab cycle on ladders!) + opposite knee pump!
-			_add_bone_euler("LeftArm", Vector3((-2.05 if is_lad else -2.15) + sway * 0.58, 0.0, -0.22 - shim * maxf(0.0, sway)), cw)
-			_add_bone_euler("LeftForeArm", Vector3(-0.62 - maxf(0.0, -sway) * 0.48, 0.0, 0.0), cw)
-			_add_bone_euler("RightArm", Vector3((-2.05 if is_lad else -2.15) - sway * 0.58, 0.0, 0.22 + shim * maxf(0.0, -sway)), cw)
-			_add_bone_euler("RightForeArm", Vector3(-0.62 - maxf(0.0, sway) * 0.48, 0.0, 0.0), cw)
-			_add_bone_euler("Spine", Vector3(0.16 if is_lad else 0.22, sway * (0.14 if climb_state == "climb_shimmy" else 0.05), 0.0), cw)
-			_add_bone_euler("Head", Vector3(-0.35, 0.0, 0.0), cw)
-			_add_bone_euler("LeftUpLeg", Vector3(-0.48 - sway * 0.46, 0.0, 0.0), cw)
-			_add_bone_euler("LeftLeg", Vector3(0.72 + maxf(0.0, sway) * 0.52, 0.0, 0.0), cw)
-			_add_bone_euler("RightUpLeg", Vector3(-0.48 + sway * 0.46, 0.0, 0.0), cw)
-			_add_bone_euler("RightLeg", Vector3(0.72 + maxf(0.0, -sway) * 0.52, 0.0, 0.0), cw)
-
-	if _pose_blend_air > 0.01:
-		_add_bone_euler("LeftUpLeg", Vector3(-0.42, 0.0, 0.0), _pose_blend_air)
-		_add_bone_euler("LeftLeg", Vector3(0.55, 0.0, 0.0), _pose_blend_air)
-		_add_bone_euler("RightUpLeg", Vector3(-0.22, 0.0, 0.0), _pose_blend_air)
-		_add_bone_euler("RightLeg", Vector3(0.32, 0.0, 0.0), _pose_blend_air)
-		_add_bone_euler("LeftArm", Vector3(-0.25, 0.0, -0.35), _pose_blend_air)
-		_add_bone_euler("RightArm", Vector3(-0.25, 0.0, 0.35), _pose_blend_air)
-
-	if crouch_blend > 0.01:
-		_add_bone_euler("Spine", Vector3(0.32, 0.0, 0.0), crouch_blend)
-		_add_bone_euler("Spine1", Vector3(0.22, 0.0, 0.0), crouch_blend)
-		_add_bone_euler("Head", Vector3(-0.28, 0.0, 0.0), crouch_blend)
-		_add_bone_euler("LeftUpLeg", Vector3(-0.55, 0.0, 0.0), crouch_blend)
-		_add_bone_euler("LeftLeg", Vector3(0.75, 0.0, 0.0), crouch_blend)
-		_add_bone_euler("RightUpLeg", Vector3(-0.55, 0.0, 0.0), crouch_blend)
-		_add_bone_euler("RightLeg", Vector3(0.75, 0.0, 0.0), crouch_blend)
-
-	if _pose_blend_ext > 0.01:
-		match _external_pose:
-			"entry_open":
-				_add_bone_euler("LeftArm", Vector3(-0.92, -0.25, -0.18), _pose_blend_ext)
-				_add_bone_euler("LeftForeArm", Vector3(-0.35, 0.0, 0.0), _pose_blend_ext)
-				_add_bone_euler("Spine", Vector3(0.18, -0.14, 0.0), _pose_blend_ext)
-			"entry_climb", "exit_climb":
-				_add_bone_euler("Spine", Vector3(0.42, 0.0, 0.0), _pose_blend_ext)
-				_add_bone_euler("Spine1", Vector3(0.26, 0.0, 0.0), _pose_blend_ext)
-				_add_bone_euler("Head", Vector3(-0.24, 0.0, 0.0), _pose_blend_ext)
-				_add_bone_euler("LeftUpLeg", Vector3(-0.78, 0.0, 0.0), _pose_blend_ext)
-				_add_bone_euler("LeftLeg", Vector3(0.92, 0.0, 0.0), _pose_blend_ext)
-				_add_bone_euler("LeftArm", Vector3(-0.68, 0.0, -0.15), _pose_blend_ext)
-				_add_bone_euler("RightArm", Vector3(-0.58, 0.0, 0.15), _pose_blend_ext)
+func _process(_dt: float) -> void:
+	# AnimationPlayer owns ALL real CC0 mocap clips directly (NO broken _add_bone_euler() overwrite hack!)
+	if action_timer > 0.0:
+		action_timer = maxf(0.0, action_timer - _dt)
+		if action_timer <= 0.0:
+			action_clip = ""
 
 func _play_anim(anim_name: String, blend_t: float = 0.18) -> void:
 	if anim_player == null or current_anim == anim_name:
@@ -553,6 +509,13 @@ func step_on_foot(dt: float, world, car_pos: Vector3, weather: float, puddle_lev
 	if climb_state != "none":
 		near_climb_prompt = false
 		step_climb_input(dt, fwd_in, right_in, jump_pressed, crouching, world)
+		if ual_loaded:
+			if climb_state == "climb_mantle":
+				_play_anim("ual/Interact", 0.08)
+			elif climb_state == "climb_move" or climb_state == "climb_shimmy" or (climb_state == "climb_ladder" and absf(fwd_in) > 0.1):
+				_play_anim("ual/Push", 0.10)
+			else:
+				_play_anim("ual/Crouch_Idle", 0.12)
 		if model_root != null:
 			model_root.basis = Basis.IDENTITY
 		breath_phase = fposmod(breath_phase + 2.6 * dt, TAU)
@@ -685,16 +648,31 @@ func step_on_foot(dt: float, world, car_pos: Vector3, weather: float, puddle_lev
 	var breath_rate := lerpf(1.5, 4.4, clampf(1.0 - stamina / 100.0, 0.0, 1.0))
 	breath_phase = fposmod(breath_phase + breath_rate * dt, TAU)
 
-	# Skeletal animation state machine (Idle / Walk / Run) scaled by surface foot_drag
+	# Skeletal animation state machine driven by REAL CC0 UAL mocap clips (+ base Idle/Walk/Run fallback)!
 	var h_speed := Vector2(velocity.x, velocity.z).length()
+	var w_depth := float(world.get_water_depth_at(global_position)) if world.has_method("get_water_depth_at") else 0.0
 	if anim_player != null:
 		anim_player.speed_scale = lerpf(0.75, 1.0, clampf(foot_drag, 0.5, 1.0))
-	if h_speed > 5.0 * foot_drag:
-		_play_anim("Run", 0.16)
+	if action_timer > 0.0 and not action_clip.is_empty():
+		_play_anim(action_clip, 0.08)
+	elif Input.is_physical_key_pressed(KEY_Q):
+		trigger_action_clip("Punch_Cross", 0.55)
+	elif Input.is_physical_key_pressed(KEY_X):
+		trigger_action_clip("Hit_Chest", 0.50)
+	elif w_depth > 0.35 and ual_loaded:
+		_play_anim("ual/Swim_Fwd" if h_speed > 0.4 else "ual/Swim_Idle", 0.18)
+	elif not grounded and ual_loaded:
+		_play_anim("ual/Jump", 0.10)
+	elif crouching and ual_loaded:
+		_play_anim("ual/Crouch_Fwd" if h_speed > 0.3 else "ual/Crouch_Idle", 0.16)
+	elif sprinting and h_speed > 4.5 and ual_loaded:
+		_play_anim("ual/Sprint", 0.14)
+	elif h_speed > 5.0 * foot_drag:
+		_play_anim("ual/Jog_Fwd" if ual_loaded else "Run", 0.16)
 	elif h_speed > 0.35:
-		_play_anim("Walk", 0.16)
+		_play_anim("ual/Walk" if ual_loaded else "Walk", 0.16)
 	else:
-		_play_anim("Idle", 0.22)
+		_play_anim("ual/Idle" if ual_loaded else "Idle", 0.22)
 
 	# Environmental effects: splash & ripple the ACTUAL water ONLY when stepping inside a puddle or water ford!
 	var sinfo: Dictionary = world.get_surface_info(global_position, near.lateral)
