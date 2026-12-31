@@ -2300,9 +2300,18 @@ func _process(_dt:float) -> void:
 	var phase_suffix := ("  [%s]" % car_entry.get_phase_label()) if (car_entry != null and car_entry.is_busy()) else ""
 	status.text="%02d:%02d   •   %s   •   %s   •   %s%s   •   Lights: %s   •   Rain %s (%d%%)   •   %s" % [hours,minutes,current_zone_name,car_name,surface_name,phase_suffix,LIGHT_MODE_NAMES[light_mode],"ON" if rain_target else "OFF",roundi(puddle_level * 100.0),CAM_NAMES[cam_mode]]
 	if prompt_label != null:
-		if on_foot and player_node != null and player_node.global_position.distance_to(car_pos) <= 4.2:
-			prompt_label.text = "Press F to Enter %s" % str(CAR_PRESETS[current_car_idx]["name"])
-			prompt_label.visible = true
+		if on_foot and player_node != null:
+			if player_node.climb_state != "none":
+				prompt_label.text = "[%s]  W/S Climb · A/D Shimmy · Space Mantle/Jump · C Drop" % player_node.climb_state.to_upper()
+				prompt_label.visible = true
+			elif player_node.global_position.distance_to(car_pos) <= 4.2:
+				prompt_label.text = "Press F to Enter %s  ·  E to Climb" % str(CAR_PRESETS[current_car_idx]["name"])
+				prompt_label.visible = true
+			elif player_node.near_climb_prompt:
+				prompt_label.text = "Press E (or W+Space) to Climb"
+				prompt_label.visible = true
+			else:
+				prompt_label.visible = false
 		else:
 			prompt_label.visible = false
 	if paused:

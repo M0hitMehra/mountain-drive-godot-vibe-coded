@@ -12,6 +12,10 @@ const STAMINA_DRAIN_SPRINT := 9.5
 const STAMINA_REGEN_IDLE := 18.0
 const STAMINA_REGEN_WALK := 9.0
 const STAMINA_JUMP_COST := 12.0
+const CLIMB_SPEED := 2.6
+const SHIMMY_SPEED := 2.0
+const CLIMB_WALL_OFFSET := 0.42
+const STAMINA_CLIMB_DRAIN := 5.5
 
 const RGBMoCapReceiverScript = preload("res://addons/rgbmocap_godot/rgbmocap_receiver.gd")
 
@@ -51,6 +55,21 @@ var decal_pool = null
 var splash_fx = null
 var current_surface_id := "asphalt"
 var _slope_quat := Quaternion.IDENTITY
+
+# Universal Climbing & Mantling state machine (inspired by AC / Uncharted / Onyx Godot 4 systems)
+var climb_state := "none" # none | climb_idle | climb_move | climb_shimmy | climb_mantle
+var climb_normal := Vector3.BACK
+var climb_point := Vector3.ZERO
+var climb_top_y := 0.0
+var climb_base_y := 0.0
+var climb_kind := ""
+var climb_phase := 0.0
+var climb_cooldown := 0.0
+var mantle_t := 0.0
+var mantle_start := Vector3.ZERO
+var mantle_end := Vector3.ZERO
+var near_climb_prompt := false
+var _pose_blend_climb := 0.0
 
 func _ready() -> void:
 	collision_layer = 8
@@ -231,10 +250,41 @@ func _add_bone_euler(short_name: String, euler: Vector3, weight: float) -> void:
 func _process(dt: float) -> void:
 	if _skeleton == null or not visible:
 		return
-	# Smooth procedural Mixamo bone layering on top of Idle/Walk/Run (Jump, Crouch, Door Reach/Climb)
-	var target_air := 1.0 if (is_active and absf(velocity.y) > 0.6) else 0.0
+	# Smooth procedural Mixamo bone layering on top of Idle/Walk/Run (Jump, Crouch, Door Reach/Climb, Universal Climbing!)
+	var target_climb := 1.0 if climb_state != "none" else 0.0
+	_pose_blend_climb = lerpf(_pose_blend_climb, target_climb, minf(1.0, dt * 12.0))
+	var target_air := 1.0 if (is_active and climb_state == "none" and absf(velocity.y) > 0.6) else 0.0
 	_pose_blend_air = lerpf(_pose_blend_air, target_air, minf(1.0, dt * 10.0))
 	_pose_blend_ext = lerpf(_pose_blend_ext, _external_pose_weight if _external_pose != "none" else 0.0, minf(1.0, dt * 10.0))
+
+	if _pose_blend_climb > 0.01:
+		var cw := _pose_blend_climb
+		if climb_state == "climb_mantle":
+			# Hand press down, deep chest duck, high knee tuck pulling onto standable ledge!
+			var mt := clampf(mantle_t, 0.0, 1.0)
+			var tuck := sin(mt * PI)
+			_add_bone_euler("Spine", Vector3(0.55 * tuck, 0.0, 0.0), cw)
+			_add_bone_euler("Spine1", Vector3(0.32 * tuck, 0.0, 0.0), cw)
+			_add_bone_euler("Head", Vector3(-0.30 * tuck, 0.0, 0.0), cw)
+			_add_bone_euler("LeftArm", Vector3(-0.85 + mt * 0.65, 0.0, -0.22), cw)
+			_add_bone_euler("RightArm", Vector3(-0.85 + mt * 0.65, 0.0, 0.22), cw)
+			_add_bone_euler("LeftUpLeg", Vector3(-1.05 * tuck, 0.0, 0.0), cw)
+			_add_bone_euler("LeftLeg", Vector3(1.25 * tuck, 0.0, 0.0), cw)
+			_add_bone_euler("RightUpLeg", Vector3(-0.35 * tuck, 0.0, 0.0), cw)
+		else:
+			var sway := sin(climb_phase) if (climb_state == "climb_move" or climb_state == "climb_shimmy") else sin(breath_phase) * 0.08
+			var shim := 0.35 if climb_state == "climb_shimmy" else 0.0
+			# Alternating hand-over-hand reaching + opposite knee pump!
+			_add_bone_euler("LeftArm", Vector3(-2.15 + sway * 0.55, 0.0, -0.28 - shim * maxf(0.0, sway)), cw)
+			_add_bone_euler("LeftForeArm", Vector3(-0.55 - maxf(0.0, -sway) * 0.45, 0.0, 0.0), cw)
+			_add_bone_euler("RightArm", Vector3(-2.15 - sway * 0.55, 0.0, 0.28 + shim * maxf(0.0, -sway)), cw)
+			_add_bone_euler("RightForeArm", Vector3(-0.55 - maxf(0.0, sway) * 0.45, 0.0, 0.0), cw)
+			_add_bone_euler("Spine", Vector3(0.22, sway * (0.14 if climb_state == "climb_shimmy" else 0.06), 0.0), cw)
+			_add_bone_euler("Head", Vector3(-0.35, 0.0, 0.0), cw)
+			_add_bone_euler("LeftUpLeg", Vector3(-0.45 - sway * 0.42, 0.0, 0.0), cw)
+			_add_bone_euler("LeftLeg", Vector3(0.68 + maxf(0.0, sway) * 0.48, 0.0, 0.0), cw)
+			_add_bone_euler("RightUpLeg", Vector3(-0.45 + sway * 0.42, 0.0, 0.0), cw)
+			_add_bone_euler("RightLeg", Vector3(0.68 + maxf(0.0, -sway) * 0.48, 0.0, 0.0), cw)
 
 	if _pose_blend_air > 0.01:
 		_add_bone_euler("LeftUpLeg", Vector3(-0.42, 0.0, 0.0), _pose_blend_air)
@@ -288,12 +338,97 @@ func activate_at(pos: Vector3, yaw: float, inherit_vel: Vector3 = Vector3.ZERO) 
 func deactivate() -> void:
 	is_active = false
 	visible = false
+	climb_state = "none"
+	near_climb_prompt = false
 	if is_instance_valid(puddle_splash): puddle_splash.emitting = false
 	if is_instance_valid(dirt_dust): dirt_dust.emitting = false
+
+func try_start_climb(world, car_pos: Vector3) -> bool:
+	if world == null or not world.has_method("query_climbable_surface") or exhausted:
+		return false
+	var fwd := Vector3(-sin(rotation.y), 0.0, -cos(rotation.y))
+	var hit: Dictionary = world.query_climbable_surface(global_position, fwd, 1.55, car_pos)
+	if not bool(hit.get("hit", false)):
+		return false
+	climb_normal = (hit["normal"] as Vector3).normalized()
+	climb_point = hit["point"] as Vector3
+	climb_top_y = float(hit["top_y"])
+	climb_base_y = float(hit["base_y"])
+	climb_kind = str(hit["kind"])
+	climb_phase = 0.0
+	climb_state = "climb_idle"
+	velocity = Vector3.ZERO
+	rotation.y = atan2(climb_normal.x, climb_normal.z)
+	global_position.x = climb_point.x + climb_normal.x * CLIMB_WALL_OFFSET
+	global_position.z = climb_point.z + climb_normal.z * CLIMB_WALL_OFFSET
+	_play_anim("Idle", 0.12)
+	return true
+
+func step_climb_input(dt: float, fwd_in: float, right_in: float, jump_pressed: bool, drop_pressed: bool, world) -> void:
+	if climb_state == "none":
+		return
+	if climb_state == "climb_mantle":
+		mantle_t = minf(1.0, mantle_t + dt / 0.42)
+		var eased := 1.0 - pow(1.0 - mantle_t, 3.0)
+		var pos := mantle_start.lerp(mantle_end, eased)
+		pos.y += sin(mantle_t * PI) * 0.28
+		global_position = pos
+		if mantle_t >= 1.0:
+			climb_state = "none"
+			climb_cooldown = 0.28
+			velocity = Vector3.ZERO
+		return
+	if drop_pressed:
+		climb_state = "none"
+		climb_cooldown = 0.28
+		velocity = climb_normal * 1.6
+		return
+	# Wall-jump away if pressing Space mid-wall (below ledge mantle threshold)
+	if jump_pressed and (global_position.y + 1.75 < climb_top_y - 0.45):
+		climb_state = "none"
+		climb_cooldown = 0.35
+		velocity = climb_normal * 4.8 + Vector3.UP * (JUMP_VEL * 0.88)
+		rotation.y = atan2(-climb_normal.x, -climb_normal.z)
+		return
+	# Auto-mantle cleanly onto the standable top when reaching the ledge!
+	if (global_position.y + 1.75 >= climb_top_y - 0.45) and (fwd_in > 0.15 or jump_pressed):
+		climb_state = "climb_mantle"
+		mantle_t = 0.0
+		mantle_start = global_position
+		mantle_end = Vector3(climb_point.x - climb_normal.x * 0.62, climb_top_y + 0.05, climb_point.z - climb_normal.z * 0.62)
+		return
+
+	var tangent := Vector3(climb_normal.z, 0.0, -climb_normal.x).normalized()
+	if absf(fwd_in) > 0.1:
+		climb_state = "climb_move"
+		climb_phase += dt * 7.5 * signf(fwd_in)
+		global_position.y += fwd_in * CLIMB_SPEED * dt
+		stamina = maxf(0.0, stamina - STAMINA_CLIMB_DRAIN * dt)
+	elif absf(right_in) > 0.1:
+		climb_state = "climb_shimmy"
+		climb_phase += dt * 6.8 * signf(right_in)
+		var move_v := tangent * right_in * SHIMMY_SPEED * dt
+		global_position += move_v
+		climb_point += move_v
+		stamina = maxf(0.0, stamina - STAMINA_CLIMB_DRAIN * 0.6 * dt)
+	else:
+		climb_state = "climb_idle"
+
+	rotation.y = atan2(climb_normal.x, climb_normal.z)
+	global_position.y = clampf(global_position.y, climb_base_y, climb_top_y - 0.35)
+	if global_position.y <= float(world.ground_height(global_position.x, global_position.z)) + 0.02 and fwd_in < -0.1:
+		climb_state = "none"
+		climb_cooldown = 0.25
+		velocity = Vector3.ZERO
+	if stamina <= 1.0:
+		exhausted = true
+		climb_state = "none"
+		climb_cooldown = 0.45
 
 func step_on_foot(dt: float, world, car_pos: Vector3, weather: float, puddle_level: float, daylight: float) -> void:
 	if not is_active:
 		return
+	climb_cooldown = maxf(0.0, climb_cooldown - dt)
 
 	# Read movement input relative to player orbit camera
 	var fwd_in := (1.0 if Input.is_physical_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP) else 0.0) - (1.0 if Input.is_physical_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN) else 0.0)
@@ -301,6 +436,27 @@ func step_on_foot(dt: float, world, car_pos: Vector3, weather: float, puddle_lev
 	var sprinting_req := Input.is_physical_key_pressed(KEY_SHIFT)
 	var crouching := Input.is_physical_key_pressed(KEY_C)
 	var jump_pressed := Input.is_physical_key_pressed(KEY_SPACE)
+	var climb_key := Input.is_physical_key_pressed(KEY_E)
+
+	# Active climbing state takes over locomotion until mantle / wall-jump / drop!
+	if climb_state != "none":
+		near_climb_prompt = false
+		step_climb_input(dt, fwd_in, right_in, jump_pressed, crouching, world)
+		if model_root != null:
+			model_root.basis = Basis.IDENTITY
+		breath_phase = fposmod(breath_phase + 2.6 * dt, TAU)
+		return
+
+	# Check nearby climbable object for contextual prompt + E/Space latch!
+	var look_fwd := Vector3(-sin(rotation.y), 0.0, -cos(rotation.y))
+	near_climb_prompt = false
+	if climb_cooldown <= 0.0 and world != null and world.has_method("query_climbable_surface"):
+		var probe: Dictionary = world.query_climbable_surface(global_position, look_fwd, 1.55, car_pos)
+		if bool(probe.get("hit", false)):
+			near_climb_prompt = true
+			if climb_key or (jump_pressed and fwd_in > 0.2):
+				if try_start_climb(world, car_pos):
+					return
 
 	var cam_fwd := Vector3(-sin(cam_yaw), 0.0, -cos(cam_yaw))
 	var cam_right := Vector3(cos(cam_yaw), 0.0, -sin(cam_yaw))
@@ -337,8 +493,8 @@ func step_on_foot(dt: float, world, car_pos: Vector3, weather: float, puddle_lev
 	velocity.x = lerpf(velocity.x, target_vel_xz.x, minf(1.0, dt * accel_rate))
 	velocity.z = lerpf(velocity.z, target_vel_xz.z, minf(1.0, dt * accel_rate))
 
-	# Ground height: support standing on terrain, paved road, OR climbing onto the car hood/roof!
-	var ground_y := float(world.ground_height(global_position.x, global_position.z)) + 0.05
+	# Ground height: support standing on terrain, paved road, EVERY climbed object top, OR car hood/roof!
+	var ground_y := float(world.get_surface_top_at(global_position.x, global_position.z, global_position.y)) + 0.05 if world.has_method("get_surface_top_at") else (float(world.ground_height(global_position.x, global_position.z)) + 0.05)
 	var near = world.find_closest_road(global_position)
 	if absf(near.lateral) <= 6.2:
 		ground_y = maxf(ground_y, near.pos.y + 0.04)

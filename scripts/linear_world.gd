@@ -602,7 +602,7 @@ func _build_jungle_and_saplings() -> void:
 		var rsc := rng.randf_range(0.72, 1.15)
 		var rgy := ground_height(rx, rz) - 0.95
 		rock_xfs.append(Transform3D(Basis(Vector3.UP, rng.randf_range(0, TAU)).scaled(Vector3.ONE * rsc), Vector3(rx, rgy, rz)))
-		_register_prop_circle(rx, rz, 1.9 * rsc)
+		_register_prop_circle(rx, rz, 1.9 * rsc, ground_height(rx, rz) + 1.45)
 	_build_mm_from_scene("res://assets/rock_moss_set_01/rock_moss_set_01_1k.gltf", rock_xfs, 2.2, false, 150.0, true, true)
 
 	# 14 DESTRUCTIBLE young fir saplings strictly along outer road shoulders (single centered mesh, alpha-scissor!)
@@ -826,7 +826,7 @@ void fragment() {
 		for side in [-1.0, 1.0]:
 			var lp := Vector3(side * 9.0, 0.0, float(lz))
 			var pm := MeshInstance3D.new(); pm.mesh = pole_m; pm.position = lp + Vector3.UP * 2.7; add_child(pm)
-			_register_prop_circle(lp.x, lp.z, 0.28)
+			_register_prop_circle(lp.x, lp.z, 0.28, 5.45)
 			var bm := MeshInstance3D.new(); bm.mesh = bulb_m; bm.position = lp + Vector3.UP * 5.45; add_child(bm)
 			var cm := MeshInstance3D.new(); cm.mesh = cone_m; cm.position = lp + Vector3.UP * 2.6; add_child(cm)
 			if lamp_lights.size() < 6 and (lz == 120 or lz == 152 or lz == 210):
@@ -911,8 +911,8 @@ func _build_sea_and_shore() -> void:
 		Transform3D(Basis(Vector3.UP, 2.1).scaled(Vector3(1.2, 1.0, 1.1)), Vector3(56.0, -3.4, SHORE_Z - 4.0)),
 	]
 	_build_mm_from_scene("res://assets/rock_face_01/rock_face_01_1k.gltf", cr_xfs, 4.2, false, 240.0, true, true)
-	_register_prop_circle(-56.0, SHORE_Z - 4.0, 3.0)
-	_register_prop_circle(56.0, SHORE_Z - 4.0, 3.2)
+	_register_prop_circle(-56.0, SHORE_Z - 4.0, 3.0, ground_height(-56.0, SHORE_Z - 4.0) + 2.4)
+	_register_prop_circle(56.0, SHORE_Z - 4.0, 3.2, ground_height(56.0, SHORE_Z - 4.0) + 2.6)
 
 	# Real photoscanned CC0 Fire Hydrants along Downtown sidewalks (4 key spots + SOLID collision!)
 	var hy_xfs: Array[Transform3D] = [
@@ -923,7 +923,7 @@ func _build_sea_and_shore() -> void:
 	]
 	_build_mm_from_scene("res://assets/fire_hydrant/fire_hydrant_1k.gltf", hy_xfs, 0.88, false, 120.0, true, true)
 	for hx in hy_xfs:
-		_register_prop_circle(hx.origin.x, hx.origin.z, 0.42)
+		_register_prop_circle(hx.origin.x, hx.origin.z, 0.42, 0.98)
 
 func _add_mm(mesh: Mesh, xfs: Array[Transform3D], cols: Array[Color], shadow: bool, vis_end: float) -> void:
 	if xfs.is_empty(): return
@@ -993,13 +993,118 @@ func check_tree_collision(wx: float, wz: float, car_radius: float = 1.15) -> Dic
 					return {"hit": true, "pos": Vector3(tc.x, 0.0, tc.y), "normal": Vector3(vx / d, 0.0, vz / d), "penetration": min_d - d}
 	return {"hit": false}
 
-func _register_prop_circle(px: float, pz: float, pr: float) -> void:
-	solid_props.append({"x": px, "z": pz, "r": pr})
+func _register_prop_circle(px: float, pz: float, pr: float, top_y: float = -9999.0) -> void:
+	var ty := top_y if top_y > -9000.0 else (ground_height(px, pz) + 1.6)
+	solid_props.append({"x": px, "z": pz, "r": pr, "top_y": ty})
 	solid_prop_count += 1
 
 func _register_prop_box(center: Vector3, sz: Vector3) -> void:
 	solid_boxes.append(AABB(center - sz * 0.5, sz))
 	solid_prop_count += 1
+
+func get_surface_top_at(wx: float, wz: float, current_y: float) -> float:
+	var best_y := ground_height(wx, wz)
+	var allow_max := current_y + 0.55
+	for b in solid_boxes:
+		if wx >= b.position.x - 0.15 and wx <= b.end.x + 0.15 and wz >= b.position.z - 0.15 and wz <= b.end.z + 0.15:
+			var top_y := b.end.y
+			if top_y <= allow_max and top_y > best_y:
+				best_y = top_y
+	for p in solid_props:
+		var dx := wx - float(p["x"])
+		var dz := wz - float(p["z"])
+		var pr := float(p["r"])
+		if dx * dx + dz * dz <= (pr + 0.15) * (pr + 0.15):
+			var ptop := float(p.get("top_y", best_y))
+			if ptop <= allow_max and ptop > best_y:
+				best_y = ptop
+	return best_y
+
+func query_climbable_surface(pos: Vector3, fwd: Vector3, reach: float = 1.55, car_pos: Vector3 = Vector3(99999.0, 0.0, 99999.0)) -> Dictionary:
+	var fdir := Vector3(fwd.x, 0.0, fwd.z)
+	if fdir.length_squared() < 0.001:
+		fdir = Vector3.FORWARD
+	fdir = fdir.normalized()
+	var best_dist := reach + 1.0
+	var best := {"hit": false}
+
+	# 1. All solid boxes (buildings, lobby piers, mountain lookout wall, concrete barriers, reception desks)
+	for b in solid_boxes:
+		var top_y := b.end.y
+		if pos.y > top_y - 0.15 or pos.y + 1.85 < b.position.y:
+			continue
+		var cx := clampf(pos.x, b.position.x, b.end.x)
+		var cz := clampf(pos.z, b.position.z, b.end.z)
+		var dx := pos.x - cx
+		var dz := pos.z - cz
+		var dist := sqrt(dx * dx + dz * dz)
+		if dist > reach or dist >= best_dist:
+			continue
+		var n := Vector3(dx, 0.0, dz)
+		if n.length_squared() < 0.0001:
+			continue
+		n = n.normalized()
+		if fdir.dot(-n) < -0.15:
+			continue
+		best_dist = dist
+		best = {"hit": true, "kind": "box", "point": Vector3(cx, pos.y, cz), "normal": n, "top_y": top_y, "base_y": b.position.y}
+
+	# 2. All cylindrical solid props (mossy rocks, coastal cliffs, fire hydrants, streetlamp poles)
+	for p in solid_props:
+		var px := float(p["x"]); var pz := float(p["z"]); var pr := float(p["r"])
+		var ptop := float(p.get("top_y", ground_height(px, pz) + 1.6))
+		var pbase := ground_height(px, pz) - 0.4
+		if pos.y > ptop - 0.15 or pos.y + 1.85 < pbase:
+			continue
+		var vx := pos.x - px; var vz := pos.z - pz
+		var center_d := sqrt(vx * vx + vz * vz)
+		var surf_d := center_d - pr
+		if surf_d > reach or surf_d < -0.5 or surf_d >= best_dist:
+			continue
+		var n := Vector3(vx, 0.0, vz).normalized() if center_d > 0.01 else Vector3.BACK
+		if fdir.dot(-n) < -0.15:
+			continue
+		best_dist = surf_d
+		best = {"hit": true, "kind": "prop", "point": Vector3(px + n.x * pr, pos.y, pz + n.z * pr), "normal": n, "top_y": ptop, "base_y": pbase}
+
+	# 3. Jungle mature tree trunks (vertical climb!)
+	var gx := floori(pos.x / 12.0); var gz := floori(pos.z / 12.0)
+	for ox in range(-1, 2):
+		for oz in range(-1, 2):
+			var key := Vector2i(gx + ox, gz + oz)
+			if not _tree_grid.has(key):
+				continue
+			for tc_v in _tree_grid[key]:
+				var tc: Vector3 = tc_v
+				var tbase := ground_height(tc.x, tc.y) - 0.3
+				var ttop := tbase + 11.5
+				if pos.y > ttop - 0.15:
+					continue
+				var vx := pos.x - tc.x; var vz := pos.z - tc.y
+				var cd := sqrt(vx * vx + vz * vz)
+				var sd := cd - tc.z
+				if sd > reach or sd < -0.4 or sd >= best_dist:
+					continue
+				var n := Vector3(vx, 0.0, vz).normalized() if cd > 0.01 else Vector3.BACK
+				if fdir.dot(-n) < -0.15:
+					continue
+				best_dist = sd
+				best = {"hit": true, "kind": "tree", "point": Vector3(tc.x + n.x * tc.z, pos.y, tc.y + n.z * tc.z), "normal": n, "top_y": ttop, "base_y": tbase}
+
+	# 4. Car hood / roof climb!
+	if car_pos.x < 50000.0:
+		var cr := 1.65
+		var ctop := car_pos.y + 1.42
+		var vx := pos.x - car_pos.x; var vz := pos.z - car_pos.z
+		var cd := sqrt(vx * vx + vz * vz)
+		var sd := cd - cr
+		if pos.y <= ctop - 0.1 and sd <= reach and sd >= -0.6 and sd < best_dist:
+			var n := Vector3(vx, 0.0, vz).normalized() if cd > 0.01 else Vector3.BACK
+			if fdir.dot(-n) >= -0.15:
+				best_dist = sd
+				best = {"hit": true, "kind": "car", "point": Vector3(car_pos.x + n.x * cr, pos.y, car_pos.z + n.z * cr), "normal": n, "top_y": ctop, "base_y": car_pos.y}
+
+	return best
 
 func check_prop_collision(wx: float, wz: float, radius: float = 1.0) -> Dictionary:
 	for p in solid_props:
